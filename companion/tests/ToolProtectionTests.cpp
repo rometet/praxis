@@ -29,7 +29,8 @@ int main() {
             nlohmann::ordered_json json = {{"keybinds", std::vector<int>(oldSize, 42)}};
             require(normalizeFeatureKeybinds(json));
             for (int i = 0; i < oldSize; ++i) require(json["keybinds"][i] == 42);
-            for (unsigned i = oldSize; i < featureCount; ++i) require(json["keybinds"][i] == 0);
+            for (unsigned i = oldSize; i < featureCount; ++i)
+                require(json["keybinds"][i] == (i == static_cast<unsigned>(Feature::FlexibleBlockPlacement) ? 'P' : 0));
         }
         std::cout << checks << " ToolProtection checks passed\n";
     } catch (std::exception const& e) { std::cerr << e.what(); return 1; }

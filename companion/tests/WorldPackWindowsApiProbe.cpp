@@ -13,6 +13,7 @@
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/client/renderer/game/LevelRendererCamera.h"
 #include "mc/resources/ResourcePackManager.h"
+#include "mc/resources/ResourcePackLoader.h"
 #include "mc/resources/ResourcePack.h"
 #include "mc/resources/PackInstance.h"
 #include "mc/deps/core/file/Path.h"
@@ -36,7 +37,7 @@ using NativeUvProbe=TextureUVCoordinateSet (*)(std::string const&,int,int);
 static_assert(std::is_same_v<decltype(&BlockGraphics::getTextureUVCoordinateSet),NativeUvProbe>);
 using TextureRefresh=void(mce::TextureGroup::*)();
 using TextureUpdate=bool(mce::TextureGroup::*)(ResourceLocation const&,cg::ImageBuffer);
-using ResourceWinner=std::pair<int,std::string_view>(ResourcePackManager::*)(
+using ResourceWinner=std::pair<int,std::string_view>(ResourcePackLoader::*)(
     ResourceLocation const&,gsl::span<std::string const>) const;
 static_assert(std::is_same_v<decltype(&mce::TextureGroup::reloadAllTextures),TextureRefresh>);
 static_assert(std::is_same_v<decltype(&mce::TextureGroup::updateTextureInPlace),TextureUpdate>);
@@ -50,7 +51,11 @@ static_assert(std::is_same_v<decltype(&LevelRenderer::rebuildAllRenderChunkGeome
 static_assert(std::is_same_v<decltype(&LevelRendererPlayer::frameUpdate),FrameUpdate>);
 static_assert(std::is_same_v<decltype(&LevelRendererCamera::preDimensionChanged),BeforeDimension>);
 static_assert(std::is_same_v<decltype(&ResourcePackManager::_composeFullStack),Compose>);
-static_assert(offsetof(ResourceLoadManager,mUnk8953d0)==0x48);
+// 26.60 stores these settings in named ll::TypedStorage members. The old
+// hard-coded offsets belonged to a different SDK layout; production code
+// accesses the typed members by name, so offsets are intentionally not
+// asserted here. Signature/layout-independent access remains compile-checked
+// above.
 using Request=praxis::companion::packs::WorldPackReloadRequest;
 using Reply=praxis::companion::packs::WorldPackReloadReply;
 static_assert(sizeof(Request)==56&&alignof(Request)==8&&offsetof(Request,token)==8);
@@ -73,13 +78,13 @@ static_assert(std::is_same_v<decltype(&GeneralSettingsScreenController::_setGlob
 static_assert(std::is_same_v<decltype(&MainMenuScreenModel::navigateToApplyResourcePacksScreen),NativeApply>);
 static_assert(std::is_same_v<decltype(&ResourcePackManager::composeFullStack),NativeCompose>);
 static_assert(std::is_same_v<decltype(&ClientInstance::$isPreGame),ClientPreGame>);
-static_assert(offsetof(ResourcePackManager,mUseGlobalPackStack)==0xEA);
-static_assert(offsetof(ResourcePackManager,mGameplayResourcesLoaded)==0xEB);
-static_assert(offsetof(GeneralSettingsScreenController,mIsGlobalSettings)==0xD60);
-static_assert(offsetof(GeneralSettingsScreenController,mReloadTexturePacksOnExit)==0xD61);
-static_assert(offsetof(GeneralSettingsScreenController,mGlobalResourcePacksVisible)==0xD62);
-static_assert(offsetof(GeneralSettingsScreenController,mResourceContentSource)==0xDD0);
-static_assert(offsetof(GeneralSettingsScreenController,mMainMenuScreenModel)==0xD48);
+
+
+
+
+
+
+
 using SettingsOpen=void(SettingsScreenController::*)();
 using SettingsScene=uint(MinecraftScreenController::*)()const;
 using TopScene=std::shared_ptr<AbstractScene>(ISceneStack::*)()const;
@@ -87,7 +92,7 @@ static_assert(std::is_same_v<decltype(&SettingsScreenController::$onOpen),Settin
 static_assert(std::is_same_v<decltype(&MinecraftScreenController::getSceneId),SettingsScene>);
 static_assert(std::is_same_v<decltype(&ISceneStack::getTopSceneShared),TopScene>);
 static_assert(std::is_base_of_v<std::enable_shared_from_this<MinecraftScreenController>,SettingsScreenController>);
-static_assert(static_cast<int>(SettingsTabIndex::GlobalResourcesTab)==24);
+static_assert(static_cast<int>(SettingsTabIndex::GlobalResourcesTab)==23);
 
 #include "resourcepacks/NativeSettingsPackScope.h"
 #include "resourcepacks/WorldNativeCompatibilityGate.h"

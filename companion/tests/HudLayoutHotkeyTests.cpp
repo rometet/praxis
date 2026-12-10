@@ -30,6 +30,16 @@ int main() {
         check(!hotkeyConflict({0,8,3},{0,0,3}),"cleared bindings never collide");
         check(modifiersMatch(8,7)&&!modifiersMatch(0,1)&&modifiersMatch(3,3),"dispatch modifier semantics");
         config.zoomKey=0;check(validRuntimeConfig(config),"clear zoom is persistent and valid");
+        config.shapeOverlayToggleKey='J';config.shapeOverlayToggleModifiers=0;
+        config.fastBlockPlacementToggleKey='B';config.fastBlockPlacementToggleModifiers=2;
+        check(validRuntimeConfig(config),"standalone toggle keys persist as ordinary policy");
+        config.shapeOverlayToggleKey=0x79;
+        check(!validRuntimeConfig(config),"engine-reserved F10 rejected for the MiniHUD toggle");
+        config.shapeOverlayToggleKey=0;config.shapeOverlayToggleModifiers=8;
+        config.fastBlockPlacementToggleKey=0x7A;
+        check(!validRuntimeConfig(config),"engine-reserved F11 rejected for the FastBlockPlacement toggle");
+        config.fastBlockPlacementToggleKey=0;config.fastBlockPlacementToggleModifiers=8;
+        check(validRuntimeConfig(config),"unbound standalone toggles stay valid");
         config.informationOptions.hudLayouts.panels[3]={true,32,-12,1.4f,8};
         check(validRuntimeConfig(config),"profile owns valid custom layout");
         config.informationOptions.hudLayouts={};check(!config.informationOptions.hudLayouts.panels[3].custom,"reset restores legacy placement");

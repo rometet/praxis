@@ -510,6 +510,9 @@ bool StandaloneGuiHost::releaseGraphics() noexcept {
         auto* previous = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(imguiContext_));
         if (imguiReady_) { map::clearMapGraphics(); ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); }
+        // The Jade measurement font lives in this atlas. Retire it before the
+        // context (and the font atlas) is destroyed.
+        clearLegacyUiFontMeasurement();
         ImGui::DestroyContext(static_cast<ImGuiContext*>(imguiContext_));
         ImGui::SetCurrentContext(previous == imguiContext_ ? nullptr : previous);
     }

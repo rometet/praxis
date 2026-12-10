@@ -5,6 +5,7 @@
 #include "gui/JapaneseText.h"
 #include "gui/LegacyUiFont.h"
 #include "runtime/Runtime.h"
+#include "platform/BlockInfoRuntime.h"
 #include <Windows.h>
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -17,6 +18,10 @@ std::shared_ptr<InformationOptions const> testFoodOptions;
 std::shared_ptr<InformationSnapshot const> testFoodSample;
 std::shared_ptr<InformationOptions const> informationOptions() noexcept {return testFoodOptions;}
 std::shared_ptr<InformationSnapshot const> informationSnapshot() noexcept {return testFoodSample;}
+}
+namespace praxis::companion {
+bool blockInfoRuntimeReady() noexcept { return false; }
+std::string blockInfoLineForHud() { return {}; }
 }
 using namespace praxis::companion;
 int main() {

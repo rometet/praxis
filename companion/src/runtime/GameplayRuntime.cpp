@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cmath>
 #include <ctime>
 #include <mutex>
 #include <tuple>
@@ -47,6 +48,7 @@ bool leftDown{};
 bool previousAlive{};
 bool aliveKnown{};
 std::uint64_t observedGeneration{};
+AngleSnapRuntimeState angleSnapState{};
 
 bool foreground() noexcept {
     DWORD process{};
@@ -66,24 +68,59 @@ unsigned currentModifiers() noexcept {
     return modifierBits((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
         (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, (GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
 }
+void retryMiningSwitchBack(LocalPlayer& player);
 void releaseMining(LocalPlayer& player) {
-    try {
-        if (mining.previousSlot >= 0 && mining.selectedSlot >= 0 && player.mInventory
-            && mining.generation == worldGeneration.load()
-            && player.mInventory->mSelectedContainerId == ContainerID::Inventory
-            && player.mInventory->mSelected == mining.selectedSlot) {
-            player.mInventory->selectSlot(mining.previousSlot, ContainerID::Inventory);
-        }
-    } catch (...) {}
-    mining.selectedSlot = mining.previousSlot = -1;
+    // Forget the target but retain the owned selection until a verified restore
+    // succeeds. A failed selectSlot must not discard the only restore receipt.
     mining.release();
+    if (mining.previousSlot < 0) mining.selectedSlot = -1;
+    retryMiningSwitchBack(player);
+}
+// Round-8: the switch-back is retried on later ticks while the automated
+// selection is still ours. Round 7 restored only inside the release path that
+// ran on the first tick after the mouse was released, so a slot change racing
+// that tick (another mod, a server-side hotbar sync) lost the restore and the
+// player was left holding the wrong tool. Selection ownership is the only
+// condition; a manual hotbar change still wins and is never overwritten.
+void retryMiningSwitchBack(LocalPlayer& player) {
+    try {
+        if (mining.previousSlot < 0 || mining.selectedSlot < 0) return;
+        if (!player.mInventory) {
+            mining.selectedSlot = mining.previousSlot = -1;
+            return;
+        }
+        if (mining.generation != worldGeneration.load()) {
+            mining.selectedSlot = mining.previousSlot = -1;
+            return;
+        }
+        // Never change the selected slot while another screen or application
+        // owns input. Keep the receipt for a safe later client tick.
+        if (!gameplayAllowed()) return;
+        if (player.mInventory->mSelectedContainerId != ContainerID::Inventory) return;
+        int const current = player.mInventory->mSelected;
+        if (!miningSwitchBackAllowed(current, mining.selectedSlot, mining.previousSlot,
+                mining.generation, worldGeneration.load())) {
+            mining.selectedSlot = mining.previousSlot = -1;
+            return;
+        }
+        player.mInventory->selectSlot(mining.previousSlot, ContainerID::Inventory);
+        if (player.mInventory->mSelected == mining.previousSlot)
+            mining.selectedSlot = mining.previousSlot = -1;
+    } catch (...) {}
 }
 void autoToolTick(IClientInstance& client, LocalPlayer& player) {
     try {
         auto s = settings();
         if (!s->on(Feature::AutoTool) || !leftDown || !gameplayAllowed()) {
             if (mining.hasTarget) releaseMining(player);
+            retryMiningSwitchBack(player);
             return;
+        }
+        // A previous target may still own the hotbar after a failed restore.
+        // Do not let observe() discard that receipt for a new target.
+        if (!mining.hasTarget && mining.selectedSlot >= 0) {
+            retryMiningSwitchBack(player);
+            if (mining.selectedSlot >= 0) return;
         }
         auto const& hit = client.getLatestHitResult();
         if (hit.mIndirectHit || hit.mType != HitResultType::Tile) {
@@ -104,7 +141,13 @@ void autoToolTick(IClientInstance& client, LocalPlayer& player) {
         MiningTargetKey const target{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z,
             static_cast<int>(player.getDimensionId()), worldGeneration.load()};
         std::uint64_t const now = GetTickCount64();
-        if (mining.hasTarget && !(mining.target == target)) releaseMining(player);
+        if (mining.hasTarget && !(mining.target == target)) {
+            releaseMining(player);
+            if (mining.selectedSlot >= 0) return;
+        }
+        // The player changed slots manually while mining: relinquish ownership.
+        if (mining.selectedSlot >= 0 && inventory.mSelected != mining.selectedSlot)
+            mining.selectedSlot = mining.previousSlot = -1;
         if (!mining.observe(target, now, static_cast<std::uint32_t>(s->autoTool.cooldownMs))) return;
         auto const& block = source.getBlock(hit.mBlock);
         std::array<MiningCandidate, 9> candidates{};
@@ -114,6 +157,10 @@ void autoToolTick(IClientInstance& client, LocalPlayer& player) {
             auto& candidate = candidates[slot];
             candidate.empty = false;
             candidate.speed = item.mItem->getDestroySpeed(item, block);
+            // A wrong or unrelated item still reports the hand-equivalent
+            // destroy speed, so require the engine's correct-tool predicate.
+            // With no suitable tool the policy returns -1 and no slot changes.
+            candidate.suitable = item.mItem->canDestroySpecial(block);
             int const maximum = item.mItem->getMaxDamage();
             int const damage = item.getDamageValue();
             candidate.maximum = maximum;
@@ -124,11 +171,20 @@ void autoToolTick(IClientInstance& client, LocalPlayer& player) {
                         && toolAtThreshold(maximum, damage, s->toolProtection)));
         }
         int const current = inventory.mSelected;
+        // An already-owned automated selection is not a new decision: keep it
+        // and let switch-back restore the player's own slot afterwards.
+        if (mining.selectedSlot >= 0 && current == mining.selectedSlot) return;
         int const chosen = chooseMiningTool(candidates, current, s->autoTool);
-        if (chosen < 0 || chosen == current) return;
+        if (!miningShouldSelect(chosen, current)) return;
         auto const generation = worldGeneration.load();
         inventory.selectSlot(chosen, ContainerID::Inventory);
-        if (inventory.mSelected != chosen) return;
+        if (!miningSelectionApplied(chosen, inventory.mSelected)) {
+            // The selection did not stick (another callback won this frame).
+            // Keep the target pending so the next tick retries instead of
+            // waiting for a brand-new crosshair hit.
+            mining.retry();
+            return;
+        }
         mining.previousSlot = s->autoTool.switchBack ? current : -1;
         mining.selectedSlot = chosen;
         mining.generation = generation;
@@ -190,16 +246,39 @@ void toggleTick(IClientInstance& client) {
 void angleLockTick(IClientInstance& client) {
     try {
         auto const s=settings();
-        if(!s->on(Feature::AngleSnap) || !gameplayAllowed()) return;
+        if(!s->on(Feature::AngleSnap) || !gameplayAllowed()) {
+            angleSnapState.reset();
+            return;
+        }
         auto const& options=s->angleSnap;
-        if(!options.lockYaw && !options.lockPitch) return;
+        if(!angleSnapActive(options)) {
+            angleSnapState.reset();
+            return;
+        }
         auto* movement=ClientMoveInputHandler::getMoveInput(client);
-        if(!movement)return;
-        // Alternative published path: 26.60 can consume look deltas from the
-        // component, even if MouseInputEvent was already handled upstream.
-        auto& look=movement->mLookDelta.get();
-        if(options.lockYaw)look.x=0.f;
-        if(options.lockPitch)look.y=0.f;
+        if(movement) {
+            // Alternative published path: 26.60 can consume look deltas from the
+            // component, even if MouseInputEvent was already handled upstream.
+            // This suppression is what freezes a legacy lock-at-enable axis.
+            auto& look=movement->mLookDelta.get();
+            if(options.lockYaw)look.x=0.f;
+            if(options.lockPitch)look.y=0.f;
+        }
+        auto* player=client.getLocalPlayer();
+        if(!player) return;
+        // The owning rotation channel is LocalPlayer::localPlayerTurn, not an
+        // absolute write to the actor rotation. The former updates the client
+        // input accumulator/camera pipeline that vanilla itself uses; the
+        // latter was overwritten by the next input frame, which is why the
+        // round-3 target/snap values never became visible.
+        auto const rot=player->getRotation();
+        LookAngles const current{rot.x,rot.y};
+        auto const target=angleSnapAdvance(angleSnapState,current,options);
+        float const deltaPitch=target.pitch-current.pitch;
+        float const deltaYaw=shortestAngleDelta(target.yaw,current.yaw);
+        if(!std::isfinite(deltaPitch) || !std::isfinite(deltaYaw)) return;
+        if(std::fabs(deltaPitch)>0.005f || std::fabs(deltaYaw)>0.005f)
+            player->localPlayerTurn(Vec2{deltaPitch,deltaYaw});
     } catch(...) {}
 }
 void recordPlayerDeath(LocalPlayer& local) {
@@ -232,6 +311,7 @@ void tick() {
         publishToggleIntent(false);
         leftDown = false;
         aliveKnown = false;
+        angleSnapState.reset();
     }
     bool const alive = player->isAlive();
     if (!alive) { toggles.clear(); publishToggleIntent(false); }
@@ -307,6 +387,7 @@ void worldExit(ll::event::ClientExitLevelEvent&) {
     leftDown = false;
     aliveKnown = false;
     observedGeneration = 0;
+    angleSnapState.reset();
     resetDeathLog();
 }
 void playerDied(ll::event::PlayerDieEvent& event) {

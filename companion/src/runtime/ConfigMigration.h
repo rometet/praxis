@@ -108,6 +108,12 @@ inline void overlayOwnedConfig(ConfigJson& document,ConfigJson const& typed,bool
 // Project only known fields for SDK decoding. The unprojected source is owned
 // separately and crosses the profile queue boundary as a serialized string.
 inline ConfigJson typedConfigDocument(ConfigJson const& source,ConfigJson const& defaults) {
+ if(defaults.is_array()&&source.is_array()) {
+  ConfigJson result=ConfigJson::array();
+  for(auto const& item:source)
+   result.push_back(defaults.empty()?item:typedConfigDocument(item,defaults[0]));
+  return result;
+ }
  auto result=defaults;
  if(!source.is_object()||!defaults.is_object())return source;
  for(auto const& [key,value]:source.items())if(defaults.contains(key)) {
@@ -116,7 +122,8 @@ inline ConfigJson typedConfigDocument(ConfigJson const& source,ConfigJson const&
  }
  return result;
 }
-inline bool validConfigDocument(ConfigJson const& value,ConfigJson const& shape,bool root=true) {
+inline bool validConfigDocument(ConfigJson const& value,ConfigJson const& shape,bool root=true,
+                               bool dynamicArray=false) {
  if(shape.is_object()) {
   if(!value.is_object()||value.size()!=shape.size())return false;
   for(auto const& [key,child]:value.items()) {
@@ -124,12 +131,17 @@ inline bool validConfigDocument(ConfigJson const& value,ConfigJson const& shape,
    if(root&&(key=="keybinds"||key=="keybindModifiers")) {
     if(!child.is_array()||child.size()<featureCount||child.size()>featureRegistryBits)return false;
     for(auto const& v:child)if(!configUnsigned(v,key=="keybinds"?255:anyModifiers))return false;
-   }else if(!validConfigDocument(child,shape.at(key),false))return false;
+   }else if(!validConfigDocument(child,shape.at(key),false,key=="shapes"))return false;
   }return true;
  }
  if(shape.is_array()) {
-  if(!value.is_array()||value.size()!=shape.size())return false;
-  for(std::size_t i=0;i<shape.size();++i)if(!validConfigDocument(value[i],shape[i],false))return false;return true;
+  if(!value.is_array())return false;
+  if(shape.empty())return true;
+  // Fixed-size std::array fields must match the default document exactly. The
+  // named MiniHUD shape list is the one intentionally dynamic array.
+  if(!dynamicArray&&value.size()!=shape.size())return false;
+  for(auto const& item:value)if(!validConfigDocument(item,shape[0],false))return false;
+  return true;
  }
  if(shape.is_boolean())return value.is_boolean();
  if(shape.is_number_integer()) {

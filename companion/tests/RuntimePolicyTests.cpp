@@ -13,14 +13,15 @@ static void require(bool value, char const* message) {
 }
 int main() {
     try {
-        require(supportedLoaderVersion({26, 60, 0, false, true}), "exact loader version accepted");
+        require(supportedLoaderVersion({26, 60, 8, false, false}), "exact loader version accepted");
         constexpr std::array unsupported{
             LoaderVersionView{26, 51, 5, false, false},
-            LoaderVersionView{26, 60, 1, false, true},
+            LoaderVersionView{26, 60, 0, false, true},
+            LoaderVersionView{26, 60, 7, false, false},
             LoaderVersionView{26, 59, 0, false, true},
             LoaderVersionView{27, 60, 0, false, true},
-            LoaderVersionView{26, 60, 0, true, true},
-            LoaderVersionView{26, 60, 0, false, false},
+            LoaderVersionView{26, 60, 8, true, true},
+            LoaderVersionView{26, 60, 8, false, true},
         };
         for (auto const& version : unsupported)
             require(!supportedLoaderVersion(version), "non-exact loader version rejected");
@@ -28,9 +29,48 @@ int main() {
         RuntimeConfig config;
         require(validRuntimeConfig(config), "default config valid");
         require(!config.fastBlockPlacement, "FastBlockPlacement defaults OFF");
+        require(!config.experimentalFeaturesEnabled,
+            "the experimental opt-in is OFF by default (including upgrades)");
         config.fastBlockPlacement=true;
-        require(runtimeSettings(config,kAllRenderPasses).fastBlockPlacement, "independent FBP beta toggle published");
+        require(!runtimeSettings(config,kAllRenderPasses).fastBlockPlacement,
+            "a saved FastBlockPlacement ON stays inert until the experimental opt-in");
+        config.experimentalFeaturesEnabled=true;
+        require(runtimeSettings(config,kAllRenderPasses).fastBlockPlacement,
+            "the explicit experimental opt-in publishes FastBlockPlacement");
+        config.experimentalFeaturesEnabled=false;
         config.fastBlockPlacement=false;
+        // Every quarantined module keeps its saved request but stays OFF until
+        // the explicit opt-in. This is the runtime half of the UI quarantine.
+        RuntimeConfig quarantined;
+        quarantined.experimentalFeaturesEnabled=false;
+        quarantined.angleSnap=true;
+        quarantined.accurateBlockPlacement=true;
+        quarantined.fastRightClick=true;
+        quarantined.fastLeftClick=true;
+        quarantined.fastBlockPlacement=true;
+        auto const allAvailable=UINT32_MAX;
+        auto const inert=runtimeSettings(quarantined,kAllRenderPasses,allAvailable);
+        require(!inert.on(Feature::AngleSnap)&&!inert.on(Feature::AccurateBlockPlacement)
+            &&!inert.on(Feature::FastRightClick)&&!inert.on(Feature::FastLeftClick)
+            &&!inert.fastBlockPlacement,
+            "saved experimental requests are not published without opt-in");
+        require(quarantined.angleSnap&&quarantined.accurateBlockPlacement&&quarantined.fastRightClick
+            &&quarantined.fastLeftClick&&quarantined.fastBlockPlacement,
+            "the quarantine never edits the saved request values");
+        quarantined.experimentalFeaturesEnabled=true;
+        auto const optedIn=runtimeSettings(quarantined,kAllRenderPasses,allAvailable);
+        require(optedIn.on(Feature::AngleSnap)&&optedIn.on(Feature::AccurateBlockPlacement)
+            &&optedIn.on(Feature::FastRightClick)&&optedIn.on(Feature::FastLeftClick)
+            &&optedIn.fastBlockPlacement,
+            "the explicit opt-in restores the saved experimental requests");
+        for (Feature feature : {Feature::AngleSnap, Feature::AccurateBlockPlacement,
+                 Feature::FastRightClick, Feature::FastLeftClick})
+            require(isQuarantinedFeature(feature), "the expected modules are quarantined");
+        require(isQuarantinedStandaloneFeature("FastBlockPlacement")
+            &&!isQuarantinedStandaloneFeature("MiniHUD")
+            &&!isQuarantinedStandaloneFeature("Jade")
+            &&!isQuarantinedStandaloneFeature(nullptr),
+            "the standalone quarantine names only FastBlockPlacement");
         auto defaults = runtimeSettings(config, kAllRenderPasses);
         for (bool enabled : defaults.enabled) require(!enabled, "every feature defaults OFF");
         require(defaults.renderMask == 0, "default render mask OFF");

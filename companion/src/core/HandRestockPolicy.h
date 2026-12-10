@@ -30,7 +30,21 @@ struct StackValue {
     bool damageable{},locked{};
     int id{},category{}; // Public typed SDK metadata, never inferred from the identity key.
     int rarity{};
-    bool operator==(StackValue const&)const=default;
+    // Vanilla ItemStackBase::isStackable verdict, assigned by InventorySnapshot.
+    // -1 = not observed (tests, offline callers): merge falls back to key equality.
+    // Equal non-negative values mean vanilla lets the stacks combine, which is
+    // LaminaSort's group id; it is deliberately excluded from operator== because
+    // it is derived item state and never part of who a stack is.
+    int mergeGroup{-1};
+    // mergeGroup is derived item state, never part of who a stack is, so it is
+    // excluded from equality exactly as documented above. A defaulted operator
+    // would have compared it and made two identical stacks unequal whenever one
+    // side had not observed the vanilla verdict.
+    bool operator==(StackValue const& o)const {
+        return key==o.key&&name==o.name&&count==o.count&&maximum==o.maximum
+            &&damageable==o.damageable&&locked==o.locked&&id==o.id
+            &&category==o.category&&rarity==o.rarity;
+    }
 };
 struct HandSnapshot {
     std::array<StackValue,37> slots{}; // offhand participates in every validation

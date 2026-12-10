@@ -17,7 +17,10 @@ inline constexpr char const* featureDisplayName(char const* stable) noexcept {
         {"InventoryTransfer","ホイール・ドラッグ移動"},
         {"AntiEffect","画面効果の抑制"},{"Freelook","フリールック"},{"FreeCamera","フリーカメラ"},{"OffhandSwap","オフハンド持ち替え"},
         {"AutoTool","自動ツール選択"},{"EffectTimer","状態効果タイマー"},{"AngleSnap","角度スナップ"},
-        {"ToggleSneakSprint","スニーク・ダッシュ切替"},{"DebugScreen","デバッグ情報"}};
+        {"ToggleSneakSprint","スニーク・ダッシュ切替"},{"DebugScreen","デバッグ情報"},
+        {"AccurateBlockPlacement","正確な向きの設置"},{"FlexibleBlockPlacement","柔軟なブロック設置"},
+        {"FastRightClick","高速右クリック"},{"FastLeftClick","高速左クリック"},
+        {"FastBlockPlacement","高速ブロック設置"},{"MiniHUD","ミニHUD (3D形状)"}};
     for(auto const& [key,label]:names)if(std::string_view(stable)==key)return label;
     return stable;
 }

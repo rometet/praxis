@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -67,13 +68,10 @@ inline constexpr bool fastPlacementEligibleHeld(
     if(nullOrEmpty || (!hasBlockRef && !isBlockPlanter))return false;
     return fastPlacementFullCube(itemId) || fastPlacementFullCube(blockId);
 }
-// Multiplayer authoritative block confirmation is not currently observed by
-// Praxis. Its 50ms client-side prediction path caused ghost blocks on BDS;
-// do not accelerate when any multiplayer signal is present.
-inline constexpr bool fastPlacementSafeNetworkScope(
-    bool isMultiplayerClient,bool isInMultiplayerGame) noexcept {
-    return !isMultiplayerClient && !isInMultiplayerGame;
-}
+// There is no separate multiplayer enable gate: the persisted master toggle is
+// the only user-facing switch, and a joined multiplayer world auto-arms the
+// bounded remote trial below (per-target/per-tick fence, rollback trip,
+// cooldown re-arm). Offline play needs no arm at all.
 // FastRightClick cannot repeat block placement in multiplayer (the
 // independent safety gate in FastClick.cpp explicitly disallows it).
 // Hence only OFFLINE fast-right advanced placement competes with
@@ -83,6 +81,12 @@ inline constexpr bool fastPlacementCompetingBlockRepeat(
     bool multiplayer,bool fastRightEnabled,bool fastRightBlockPlacement) noexcept {
     return !multiplayer && fastRightEnabled && fastRightBlockPlacement;
 }
+// Offline continuation trusts the native support/face; multiplayer requires the
+// latest hit to be the same unsnapped target so a stale prediction cannot become
+// a ghost block. Regression for "worked once, then stopped after moving".
+inline constexpr bool fastPlacementTargetAcceptable(bool multiplayer,bool hitMatches) noexcept {
+    return !multiplayer || hitMatches;
+}
 // Remote BDS trial: at most one accelerated *native continuation* every
 // three real client simulation ticks (150 ms at 20 TPS), with no repeated
 // support+face target, even when render ticks accumulate many HitResults.
@@ -90,10 +94,12 @@ inline constexpr bool fastPlacementCompetingBlockRepeat(
 struct FastPlacementRemoteFence {
     std::uint64_t generation{},lastTick{};
     int lastX{},lastY{},lastZ{},lastFace{-1};
-    bool reserve(std::uint64_t gen,std::uint64_t tick,int x,int y,int z,int face) noexcept {
+    bool reserve(std::uint64_t gen,std::uint64_t tick,int x,int y,int z,int face,
+                 int minTicks=3) noexcept {
         if(!gen||!tick||face<0||face>=6)return false;
+        minTicks=std::clamp(minTicks,3,40);
         if(generation!=gen) {reset();generation=gen;}
-        if(lastTick && (tick<=lastTick || tick-lastTick<3))return false;
+        if(lastTick && (tick<=lastTick || tick-lastTick<static_cast<std::uint64_t>(minTicks)))return false;
         if(lastTick && x==lastX && y==lastY && z==lastZ && face==lastFace)return false;
         lastTick=tick;lastX=x;lastY=y;lastZ=z;lastFace=face;
         return true;
@@ -103,6 +109,109 @@ struct FastPlacementRemoteFence {
         lastX=lastY=lastZ=0;lastFace=-1;
     }
 };
+// Per-target multiplayer continuation fence. The native $continueBuildBlock
+// callback already carries the authoritative support+face, so an old
+// HitResult must not gate it (that was the "stops after moving" bug). This
+// fence only tracks actual emitted targets: one place per minTicks globally,
+// one pending attempt per target, and pending attempts expire instead of
+// permanently disabling the feature. Actual rollback/rejection detection lives
+// in the runtime pending-prediction table, which distinguishes "still air"
+// (missed/rejected) from "different block" (user or world change).
+struct FastPlacementPendingFence {
+    struct Entry {
+        int x{}, y{}, z{}, face{};
+        std::uint64_t tick{};
+    };
+    static constexpr std::size_t capacity = 32;
+    std::array<Entry, capacity> entries{};
+    std::size_t count{};
+    std::uint64_t generation{}, lastTick{};
+
+    void reset() noexcept {
+        entries = {};
+        count = 0;
+        generation = lastTick = 0;
+    }
+    void prune(std::uint64_t tick) noexcept {
+        constexpr std::uint64_t expiryTicks = 64;
+        for (std::size_t i = 0; i < count;) {
+            if (tick > entries[i].tick && tick - entries[i].tick >= expiryTicks) {
+                entries[i] = entries[--count];
+            } else {
+                ++i;
+            }
+        }
+    }
+    bool admit(std::uint64_t gen, std::uint64_t tick, int x, int y, int z, int face,
+               int minTicks = 3) noexcept {
+        if (!gen || !tick || face < 0 || face >= 6) return false;
+        minTicks = std::clamp(minTicks, 3, 40);
+        if (gen != generation) { reset(); generation = gen; }
+        if (lastTick && (tick <= lastTick || tick - lastTick < static_cast<std::uint64_t>(minTicks)))
+            return false;
+        prune(tick);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (entries[i].x == x && entries[i].y == y && entries[i].z == z
+                && entries[i].face == face) {
+                // A still-pending same target is a duplicate; after expiry the
+                // entry was pruned and a legitimate re-arm is allowed.
+                return false;
+            }
+        }
+        if (count >= capacity) return false;
+        entries[count++] = Entry{x, y, z, face, tick};
+        lastTick = tick;
+        return true;
+    }
+    // A reservation describes one *emitted* native attempt, not a guaranteed
+    // placement. When the native call demonstrably had no effect (the build
+    // clock did not move and the destination is still empty), the reservation
+    // must be released instead of blocking the same support+face for the whole
+    // 64-tick expiry window. That starvation was the "almost every hook call
+    // fence-rejected" behaviour in the round-3 real-device log.
+    bool release(std::uint64_t gen, int x, int y, int z, int face) noexcept {
+        if (gen != generation) return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            auto const& entry = entries[i];
+            if (entry.x == x && entry.y == y && entry.z == z && entry.face == face) {
+                entries[i] = entries[--count];
+                return true;
+            }
+        }
+        return false;
+    }
+};
+// A native continuation is only evidence of an actual placement when the
+// GameMode build clock advanced or the destination stopped being air. Writing
+// buildingTickDelay (or a zeroed delay scale) without either signal is not
+// proof that a block was placed and must not be counted as acceleration.
+inline constexpr bool fastPlacementNativeEffect(
+    bool buildClockMoved, bool destinationOccupied) noexcept {
+    return buildClockMoved || destinationOccupied;
+}
+// 26.60's continuation path can update BuildContext (mHasLastBuiltPosition /
+// mLastBuiltBlockPosition) without moving mLastBuildTime on the same call, and
+// a drag-built line advances mNextBuildPos rather than the adjacent cell. Any
+// of the three native signals is proof that the continuation did something;
+// requiring only the clock was the round-3 false-negative.
+inline constexpr bool fastPlacementNativeEffectDetailed(
+    bool buildClockMoved, bool destinationOccupied, bool lastBuiltMoved) noexcept {
+    return fastPlacementNativeEffect(buildClockMoved, destinationOccupied) || lastBuiltMoved;
+}
+// The hook receives the native buildDelayScale. Use the ratio between the
+// trial delay and the vanilla delay instead of only mutating the field that
+// 26.60's continuation gate does not re-read (observed in the round-3 log as
+// nativeDelayOverwrites=0 / nativeBuildClockUpdates=0).
+inline constexpr float fastPlacementTrialScale(
+    float originalDelayMs, float trialDelayMs) noexcept {
+    if (!(originalDelayMs > 0.0f) || !(trialDelayMs > 0.0f)) return 1.0f;
+    float const ratio = trialDelayMs / originalDelayMs;
+    return ratio >= 1.0f ? 1.0f : (ratio < 0.05f ? 0.05f : ratio);
+}
+// After this many consecutive no-effect attempts for a world, the bounded
+// experiment stops instead of logging a fake "accelerated" path forever. OFF/ON
+// of the persisted master toggle clears the latch and retries.
+inline constexpr unsigned fastPlacementNoEffectStopLimit = 8;
 struct FastPlacementAdmission {
     bool moduleEnabled{}, focused{}, nativeInput{}, held{}, creative{};
     bool fullCube{}, supportSolid{}, interactive{}, modifierHeld{}, competing{};
@@ -111,6 +220,23 @@ inline constexpr bool fastPlacementAdmitted(FastPlacementAdmission const& a) noe
     return a.moduleEnabled && a.focused && a.nativeInput && a.held && a.creative
         && a.fullCube && a.supportSolid && !a.interactive
         && !a.modifierHeld && !a.competing;
+}
+// The persisted fastBlockPlacement toggle is the only user-facing switch.
+// Multiplayer auto-arming is therefore master-driven: a joined world arms the
+// existing per-target/per-tick BDS fence, and the user's OFF/ON simply resets
+// that world's latch so a transient rejection can be retried. A rollback trip
+// still falls back to vanilla timing immediately, but it is a bounded cooldown
+// (not a permanent per-world lockout).
+inline constexpr std::uint64_t fastPlacementAutoRearmCooldownTicks = 200;
+inline constexpr bool fastPlacementAutoArmAllowed(
+    bool masterEnabled,bool remote,bool trialEnabled,bool stopped,
+    std::uint64_t stoppedAtTick,std::uint64_t tick,
+    std::uint64_t armedWorld,std::uint64_t worldGeneration) noexcept {
+    if(!masterEnabled||!remote||trialEnabled||!worldGeneration)return false;
+    if(armedWorld==worldGeneration)return false;
+    if(!stopped)return true;
+    return stoppedAtTick!=0&&tick>stoppedAtTick
+        &&tick-stoppedAtTick>=fastPlacementAutoRearmCooldownTicks;
 }
 // The historical confirmed Max=2 policy is a safety bound, not a claim that
 // the native client/server accepts two real transactions in one tick.

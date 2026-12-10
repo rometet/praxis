@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include "gui/LegacyUiFont.h"
 #include "../HeadlessRaster.h"
+namespace praxis::companion { bool debugHudNeeded() noexcept { return false; } }
 using namespace praxis::companion;
 using namespace praxis::companion::map;
 int main() {
@@ -53,6 +54,35 @@ int main() {
                     offline_ui::saveRender(file.c_str(),ImGui::GetDrawData(),int(display.x),int(display.y));
                 }
             }
+        // Key assignment is centralized: the Map page reports the six stored
+        // action keys read-only and exposes no numeric key control, so opening
+        // or drawing it can never rewrite a binding.
+        {
+            auto const before=*options.load();
+            io.DisplaySize={640,480};
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos({8,8});ImGui::SetNextWindowSize({624,464});
+            ImGui::Begin("Map settings keys",nullptr,ImGuiWindowFlags_NoSavedSettings);
+            ImGui::LogToBuffer();
+            drawMapSettings();
+            auto const log=std::string(ImGui::GetCurrentContext()->LogBuffer.c_str());
+            ImGui::LogFinish();ImGui::End();ImGui::Render();
+            if(*options.load()!=before)throw std::runtime_error("Map settings page rewrote stored action keys");
+            if(log.find("キー割当")==std::string::npos)
+                throw std::runtime_error("Map settings page does not point at the dedicated key page");
+            for(auto const& label:{"ミニマップ切替", "拡大", "縮小", "洞窟切替", "自分を中心に", "地点を追加"})
+                if(log.find(label)==std::string::npos)
+                    throw std::runtime_error("Map settings page dropped a stored action key row");
+            // Compare each actual label/value pair, not unrelated numeric
+            // settings elsewhere on the Map page. The old sliders logged a
+            // VK value, not this exact human-readable label/value pair.
+            char const* labels[]{"ミニマップ切替", "拡大", "縮小", "洞窟切替", "自分を中心に", "地点を追加"};
+            for(std::size_t i=0;i<mapActionCount;++i){
+                auto const expected=std::string(labels[i])+": "+keyDisplayName(static_cast<unsigned>(selected.actionKeys[i]));
+                if(log.find(expected)==std::string::npos)
+                    throw std::runtime_error("Map action key is not shown as the expected read-only label");
+            }
+        }
         // Legacy persisted biomeText=true must not restore the removed footer.
         // Compare actual HUD geometry; coordinates and terrain still render.
         io.DisplaySize={1280,720};worldOpen=false;

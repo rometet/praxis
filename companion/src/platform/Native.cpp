@@ -16,7 +16,7 @@
 #include "platform/HandRestock.h"
 #include "platform/InventoryRequest.h"
 #include "platform/InventoryActions.h"
-#include "platform/ItemScrollerExtras.h"
+#include "platform/InventoryActions.h"
 #include "platform/FlexiblePlacement.h"
 #include "platform/FastClick.h"
 #include "platform/FastBlockPlacement.h"
@@ -26,6 +26,10 @@
 #include "render/ShulkerPreview.h"
 #include "runtime/InformationRuntime.h"
 #include "runtime/GameplayRuntime.h"
+#include "platform/CommandKeysRuntime.h"
+#include "platform/PickBlockRuntime.h"
+#include "platform/BlockInfoRuntime.h"
+#include "platform/TabTpsClient.h"
 #include "runtime/ConfigStorage.h"
 #include "map/MapRuntime.h"
 #include "ll/api/event/EventBus.h"
@@ -383,8 +387,14 @@ LL_TYPE_INSTANCE_HOOK(TickHook,ll::memory::HookPriority::Normal,LocalPlayer,
  VisualTimeScope nonRendering(nullptr);
  VisualWeatherScope nonWeatherRendering(false);
  cameraCandidateBeforeTick(*this);
+ // Item-use/block-action transactions must exist before the client assembles
+ // and sends PlayerAuthInput inside this tick. The old post-origin call ran
+ // after that packet (the round-4 "no effect" observation). LocalPlayer::
+ // sendInput itself is marked non-exported by the 26.60 SDK, so the latest
+ // supported insertion point is immediately before the native tick body.
+ tickFastClicksBeforeSendInput(*this);
  origin();
- if(lease.admitted()){updateWorld(*this);tickFlexiblePlacement(*this);tickFastBlockPlacement(*this);cameraCandidateTick(*this);observeToolProtection(*this);serviceInventoryActions();serviceHandRestock();tickFastClicks(*this);}
+ if(lease.admitted()){updateWorld(*this);tickFlexiblePlacement(*this);tickFastBlockPlacement(*this);cameraCandidateTick(*this);observeToolProtection(*this);serviceInventoryActions();serviceHandRestock();tickFastClicksLeft(*this);}
 }
 // SDK-typed, local FreeCamera callbacks. Lamium v0.1.8 is a behavior reference;
 // these handlers share Praxis admission/lease and do not change other owners.
@@ -491,7 +501,6 @@ bool installNative(){
  // a complete exception barrier; retain fail-closed behavior on error.
  if(inventoryRequestsReady && !installHandRestock())logGuiInfo("HandRestock backend unavailable; existing features retained");
  if(inventoryRequestsReady && !installInventoryActions())logGuiInfo("InventorySort/InventoryTransfer backend unavailable; existing features retained");
- if(inventoryRequestsReady && !installItemScrollerExtras())logGuiInfo("ItemScroller recipe/trade extension unavailable; existing sort/transfer retained");
  zoomMouseListener=ll::event::EventBus::getInstance().emplaceListener<ll::event::MouseInputEvent>(
   [](ll::event::MouseInputEvent& event){
    NativeHookLifetime::Lease lease(nativeLifetime);if(!lease.admitted())return;
@@ -509,6 +518,9 @@ bool installNative(){
  cameraKeyListener=ll::event::EventBus::getInstance().emplaceListener<ll::event::KeyInputEvent>(
   [](ll::event::KeyInputEvent& event){
    NativeHookLifetime::Lease lease(nativeLifetime);if(!lease.admitted())return;
+   if(!event.isCancelled() && tabtps::suppressVanillaTabKey(event.keyCode())) {
+    event.cancel();return;
+   }
    if(cameraCandidateKey(event.keyCode(),event.isDown(),event.isCancelled()))event.cancel();
   });
  if(!cameraKeyListener){removeNative();return false;}
@@ -516,6 +528,9 @@ bool installNative(){
   [](ll::event::ClientExitLevelEvent& event){NativeHookLifetime::Lease lease(nativeLifetime);if(lease.admitted()){cameraCandidateExit(event.self());resetWorldRuntime();}});
  if(!worldExitListener){removeNative();return false;}
  if(!startGameplayRuntime()){removeNative();return false;}
+ if(!startCommandKeysRuntime()){removeNative();return false;}
+ if(!startPickBlockRuntime())logGuiInfo("PickBlock runtime unavailable; the feature stays off");
+ if(!installBlockInfoRuntime())logGuiInfo("BlockInfo runtime unavailable; the feature stays off");
  if(!startInformationRuntime()){removeNative();return false;}
  if(!installShulkerPreview()){removeNative();return false;}
  if(!installFlexiblePlacement()){removeNative();return false;}
@@ -570,7 +585,6 @@ bool removeNative()noexcept{
  bool toolProtectionRemoved=removeToolProtection();
  bool handRestockRemoved=removeHandRestock();
  bool inventoryActionsRemoved=removeInventoryActions();
- bool itemScrollerRemoved=removeItemScrollerExtras();
  bool inventoryRequestsRemoved=inventory::removeRequests();
  bool flexiblePlacementRemoved=removeFlexiblePlacement();
  removeFastClicks();
@@ -578,9 +592,10 @@ bool removeNative()noexcept{
  bool ok=shutdownGuiBackend();
  if(!timeChangerRemoved||!weatherChangerRemoved)ok=false;
  if(!toolProtectionRemoved)ok=false;
- if(!handRestockRemoved||!inventoryRequestsRemoved||!inventoryActionsRemoved||!itemScrollerRemoved)ok=false;
+ if(!handRestockRemoved||!inventoryRequestsRemoved||!inventoryActionsRemoved)ok=false;
  if(!flexiblePlacementRemoved)ok=false;
  if(!stopInformationRuntime())ok=false;
+ if(!stopCommandKeysRuntime())ok=false;
  if(!stopGameplayRuntime())ok=false;
  availableFeatures.fetch_and(~(featureRegistryBit(unsigned(Feature::AutoTool))
    |featureRegistryBit(unsigned(Feature::EffectTimer))

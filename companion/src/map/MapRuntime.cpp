@@ -2,6 +2,7 @@
 #include "map/DeathHistory.h"
 #include "render/InformationHud.h"
 #include "gui/JapaneseText.h"
+#include "gui/KeyText.h"
 #include "map/MapCore.h"
 #include "map/MapDataSource.h"
 #include "map/MapPersistence.h"
@@ -16,6 +17,7 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/world/level/dimension/Dimension.h"
 #endif
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <ctime>
@@ -653,7 +655,6 @@ void drawMapSettings() noexcept {
     auto setting = *old;
     bool changed = false;
     ImGui::PushID("PraxisMap");
-    ImGui::TextWrapped("初期は無効。Mで地図のON/OFF。広域地図を開くと、左ドラッグで移動・ホイールで拡大縮小。右クリックで地点の下書きを作り、下の保存で確定します。未読込みの地形は表示できません。");
     changed |= ImGui::Checkbox("地図を有効に", &setting.enabled);
     changed |= ImGui::Checkbox("ミニマップを表示", &setting.minimap);
     ImGui::SameLine();
@@ -661,6 +662,7 @@ void drawMapSettings() noexcept {
     changed |= ImGui::Checkbox("北を上に固定", &setting.northLocked);
     ImGui::SameLine();
     changed |= ImGui::Checkbox("洞窟地図", &setting.cave);
+    ImGui::SeparatorText("レーダー");
     changed |= ImGui::Checkbox("レーダー", &setting.radar);
     changed |= ImGui::Checkbox("プレイヤー", &setting.radarCategories[0]);
     ImGui::BeginDisabled();
@@ -672,11 +674,13 @@ void drawMapSettings() noexcept {
     changed |= ImGui::Checkbox("名前を表示 (最大16件)", &setting.radarNames);
     changed |= ImGui::Checkbox("遠い印を薄くする", &setting.distanceRadar);
     ImGui::TextWrapped("レーダー: 上三角は上、点は同じ高さ、下三角は下 (差4ブロック)。");
+    ImGui::SeparatorText("表示情報");
     changed |= ImGui::Checkbox("座標", &setting.coordinates);
     changed |= ImGui::Checkbox("地点の印", &setting.waypointMarkers);
     changed |= ImGui::Checkbox("最後の死亡地点を記録", &setting.lastDeath);
     changed |= ImGui::Checkbox("低解像度の画素を揃える", &setting.snapPixels);
     changed |= ImGui::Checkbox("洞窟の深さで陰影", &setting.caveShade);
+    ImGui::SeparatorText("位置・大きさ");
     int anchor = int(setting.anchor);
     if (ImGui::Combo("ミニマップの位置", &anchor, "右上\0左上\0右下\0左下\0")) {
         setting.anchor = Anchor(anchor);
@@ -684,17 +688,6 @@ void drawMapSettings() noexcept {
     }
     changed |= ImGui::SliderInt("横のずれ", &setting.offsetX, -4096, 4096);
     changed |= ImGui::SliderInt("縦のずれ", &setting.offsetY, -4096, 4096);
-    if (ImGui::TreeNode("地図の操作キー")) {
-        char const *labels[] = {"ミニマップ切替", "拡大", "縮小", "洞窟切替", "自分を中心に", "地点を追加"};
-        bool available = actionDispatcherAvailable.load();
-        if (!available) ImGui::TextUnformatted("この表示側では操作キーを使えません。");
-        ImGui::TextWrapped("キー番号を指定します。0は未設定。「キー割当」画面ならキーを押して指定できます。");
-        ImGui::BeginDisabled(!available);
-        for (std::size_t i = 0; i < mapActionCount; ++i)
-            changed |= ImGui::SliderInt(labels[i], &setting.actionKeys[i], 0, 255);
-        ImGui::EndDisabled();
-        ImGui::TreePop();
-    }
     changed |= ImGui::SliderInt("表示半径", &setting.radius, 16, 256);
     changed |= ImGui::SliderInt("表示サイズ", &setting.pixelSize, 96, 384);
     float zoom = float(setting.zoom);
@@ -703,6 +696,20 @@ void drawMapSettings() noexcept {
         changed = true;
     }
     changed |= ImGui::SliderInt("洞窟の深さ", &setting.caveDepth, 4, 64);
+    ImGui::SeparatorText("操作・初期化");
+    // Key assignment has a single owner: the dedicated hotkey page. This page
+    // only reports the stored map action keys (no numeric key editing here).
+    if (ImGui::TreeNode("地図の操作キー")) {
+        char const *labels[] = {"ミニマップ切替", "拡大", "縮小", "洞窟切替", "自分を中心に", "地点を追加"};
+        bool available = actionDispatcherAvailable.load();
+        for (std::size_t i = 0; i < mapActionCount; ++i)
+            ImGui::TextUnformatted((std::string(labels[i]) + ": " + keyDisplayName(
+                static_cast<unsigned>(std::clamp(setting.actionKeys[i], 0, 255)))).c_str());
+        if (!available) ImGui::TextUnformatted("この表示側では操作キーを使えません。");
+        ImGui::TextDisabled("キーの変更は「キー割当」で行います。修飾キーの有無は問いません。");
+        ImGui::TreePop();
+    }
+    ImGui::TextWrapped("初期は無効。Mで地図のON/OFF。広域地図を開くと、左ドラッグで移動・ホイールで拡大縮小。右クリックで地点の下書きを作り、下の保存で確定します。未読込みの地形は表示できません。");
     if (ImGui::Button("地図を初期化")) {
         setting = Settings{};
         changed = true;

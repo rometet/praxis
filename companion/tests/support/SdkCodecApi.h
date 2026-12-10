@@ -23,5 +23,13 @@ inline Unexpected makeDeserArrayTypeError() noexcept {praxis_test::unexpectedSdk
 inline Unexpected makeDeserObjectTypeError() noexcept {praxis_test::unexpectedSdkError("object");}
 inline Unexpected makeDeserArraySizeError(std::size_t) noexcept {praxis_test::unexpectedSdkError("size");}
 inline Unexpected makeDeserMissingRequiredFieldError(std::string const&) noexcept {praxis_test::unexpectedSdkError("missing");}
+// The pinned 26.60.8 SDK also imports these five numeric/member error paths.
+// Test documents never exercise them; stubbing them keeps the host-only codec
+// test runnable without the Minecraft host's bedrock_runtime.dll.
+inline Unexpected makeDeserMemberError(std::string_view,Error&) noexcept {praxis_test::unexpectedSdkError("member");}
+inline Unexpected makeDeserIndexError(std::size_t,Error&) noexcept {praxis_test::unexpectedSdkError("index");}
+inline Unexpected makeDeserArithmeticTypeError() noexcept {praxis_test::unexpectedSdkError("arithmetic");}
+inline Unexpected makeDeserNumberRangeError(std::string_view,std::string_view) noexcept {praxis_test::unexpectedSdkError("range");}
+inline Unexpected makeDeserNumberFractionError(std::string_view) noexcept {praxis_test::unexpectedSdkError("fraction");}
 }
 }

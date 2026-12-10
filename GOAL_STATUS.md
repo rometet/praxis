@@ -27,7 +27,7 @@ Boundary: no push, no release, no live installation or Minecraft process changes
 | 3 | AngleSnap | Partially implemented (axis locks) | `core/AngleSnapPolicy.h`; public writable `MouseInputEvent::dx/dy` axis locks; ramped/snap-to-step rotation is **unavailable** because this SDK exports no safe writable rotation channel (`Actor::setRotationWrapped` is MCNAPI and did not link) | Policy tests PASS; in-game axis-lock test pending |
 | 4 | ToggleSneakSprint | Implemented | `core/ToggleSneakSprintPolicy.h`, `runtime/GameplayRuntime.cpp`; `KeyInputEvent` toggles, `Actor::setSneaking` / `Mob::setSprinting`, manual Shift/Ctrl override, reset on GUI/focus/world | Policy tests PASS; in-game test pending |
 | 5 | AppleSkin | Implemented | `core/PlayerHudPolicy.h`, `runtime/InformationRuntime.cpp`; real hunger/saturation/exhaustion attributes only when syncable and identity-valid; held-food preview from `Item::getFood()` nutrition/saturation modifier; unknown stays Unknown | Policy tests PASS; in-game test pending |
-| 6 | ItemScroller extensions | Recipe favorites + crafting-grid apply implemented; trade favorites captured; automatic trade execution unavailable | `core/ItemScrollerPolicy.h`, `platform/ItemScrollerExtras.cpp`; `AfterUIRenderEvent`, public container-manager virtuals `handlePlaceAmount` + request barrier; strict confirmation, bounded 18 steps, 50 ms spacing, 60 s deadline, cursor/screen/session checks. Trade `setRecipeIndex` is MCNAPI/not exported, so only capture/display is provided | Policy tests PASS; in-game test pending |
+| 6 | ItemScroller extensions | Removed (2026-11-27) | Follow-up to USER-QA-20261127: production page, runtime, recipe/trade automation and config registration deleted; old `itemScrollerOptions` keys are tolerated/ignored. InventorySort/InventoryTransfer remain independent | Source/build checks PASS; no live test claimed |
 | 7 | DebugScreen extensions | Implemented | `core/DebugScreenPolicy.h`, `runtime/InformationRuntime.cpp`, HUD + F10 page; client tick ID/delta, observed server tick-ID rate, looking-at, level ID/dimension/time/chunk/biome/light/memory; server heap/chunk count explicitly Unavailable | Policy tests PASS; in-game test pending |
 | 8 | MaterialCollector | Unavailable (documented) | LHolo has no exported material-list/materials API; only its HUD layout/hotkey API is public. Duplicating schematic data or reading LHolo internals is prohibited | UI limitation notice in F10; no runtime claim |
 | 9 | DeathLogger | Implemented | `map/DeathHistory.h` preload, `runtime/DeathLogCodec.h`, `runtime/DeathLog.cpp`, F10 “死亡履歴” page; bounded 64, newest-first, exact world identity, checksummed `.pdl`, async atomic writes, session fallback. Existing map last-death marker untouched | Codec/history tests PASS; file I/O and in-game test pending |
@@ -37,8 +37,9 @@ Boundary: no push, no release, no live installation or Minecraft process changes
 - New persisted feature slots: AutoTool 15, EffectTimer 16, AngleSnap 17,
   ToggleSneakSprint 18, DebugScreen 19. Slot 23 remains retired.
 - New option groups: `autoToolOptions`, `angleSnapOptions`,
-  `toggleSneakSprintOptions`, `itemScrollerOptions`, plus
-  `informationOptions.effectTimer` / `.debugScreen`.
+  `toggleSneakSprintOptions`, plus `informationOptions.effectTimer` /
+  `.debugScreen`. `itemScrollerOptions` was removed in the 2026-11-27 follow-up
+  and old values are ignored.
 - F10 additions: module cards/details, HUD section for EffectTimer, HUD layout
   editor EffectTimer panel, dedicated Debug page, dedicated Death Log page,
   ItemScroller recipe/trade favorites under InventorySort, MaterialCollector

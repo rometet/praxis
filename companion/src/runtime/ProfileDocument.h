@@ -73,6 +73,21 @@ inline nlohmann::ordered_json mergeRuntimeProfileDocument(nlohmann::ordered_json
         for(unsigned i=0;i<featureCount;++i)
             if((ownedFeatureSlotMask&featureRegistryBit(i))
                 &&((edits&featureRegistryBit(i))||current[field][i]!=baseline[field][i]))values[i]=current[field][i];
+        // A typed default must not manufacture a binding in a slot that neither
+        // the loaded source nor the destination document owns. In particular the
+        // FlexibleBlockPlacement default 'P' must not appear when an old 8-slot
+        // profile is saved over a shorter independent destination.
+        if(targetExtent) {
+            auto const protectedExtent=std::max<std::size_t>(targetExtent,extent);
+            for(std::size_t i=protectedExtent;i<count;++i) {
+                if(i>=current[field].size()||i>=baseline[field].size())continue;
+                bool const userEdited=i<featureCount
+                    &&(ownedFeatureSlotMask&featureRegistryBit(static_cast<unsigned>(i)))
+                    &&((edits&featureRegistryBit(static_cast<unsigned>(i)))
+                       ||current[field][i]!=baseline[field][i]);
+                if(!userEdited&&current[field][i]==baseline[field][i])values[i]=defaultValue;
+            }
+        }
     }
     auto favorite=target.value("favoriteModules",baseline.value("favoriteModules",std::uint32_t{}));
     auto sourceFavoriteAuthority=extent?featureRegistryMask(static_cast<unsigned>(extent)):ownedFeatureSlotMask;

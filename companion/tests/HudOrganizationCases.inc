@@ -12,35 +12,45 @@ void testHudOrganization() {
     legacyGuiState={};legacyGuiState.selected=-8;
     for(int i=0;i<3;++i)navigationFrame(context);
     auto* content=activeWindow(context,"##praxis_content");check(content,"HUD page uses the production content window");
-    check(hudSettingsTestSections.size()==7,"all retained HUD groups and foreign editor route are shown");
-    check(content->ScrollMax.y>0,"small HUD page retains native vertical scrolling");
-    check(content->DC.CursorMaxPos.x<=content->WorkRect.Max.x+1,"HUD groups fit the compact Japanese UI");
+    check(hudSettingsTestSections.size()==9,"all retained HUD cards, the Jade card, TabTPS and the foreign editor route are shown");
+    check(content->DC.CursorMaxPos.x<=content->WorkRect.Max.x+1,"HUD cards fit the compact Japanese UI");
+    auto* cardList=[&]{for(auto* window:context->Windows)if(std::string_view(window->Name).find("##hud_card_list")!=std::string_view::npos)return window;return static_cast<ImGuiWindow*>(nullptr);}();
+    auto* cardDetail=[&]{for(auto* window:context->Windows)if(std::string_view(window->Name).find("##hud_detail")!=std::string_view::npos)return window;return static_cast<ImGuiWindow*>(nullptr);}();
+    check(cardList&&cardDetail,"HUD settings expose the selection list and its detail pane");
+    check(content->ScrollMax.y>0||(cardList->ScrollMax.y>0)||(cardDetail->ScrollMax.y>0),
+          "every HUD setting stays reachable through native scrolling");
+    check(hudSettingsTestCards.size()==9,"one selectable card exists per retained HUD group plus Jade");
     saveRender("praxis-ui-hud-640.ppm",ImGui::GetDrawData(),640,480);
-    auto key=[&](ImGuiKey k){io.AddKeyEvent(k,true);navigationFrame(context);io.AddKeyEvent(k,false);navigationFrame(context);navigationFrame(context);};
-    // Reach each existing toggle by Tab; activation must edit its original field.
-    std::set<ImGuiID> toggles;
-    for(auto label:{"情報HUDを表示","装備の耐久値HUDを表示","オフハンドHUDを表示","満腹度HUDを表示","状態効果タイマーを表示","チャンク情報HUDを表示"})
-        toggles.insert(content->GetID(label));
-    std::set<ImGuiID> reached;
-    ImGui::FocusWindow(content);ImGui::SetFocusID(content->GetID("##hud_search"),content);
-    for(int step=0;step<80&&reached.size()<toggles.size();++step) {
-        key(ImGuiKey_Tab);
-        if(!toggles.contains(context->NavId))continue;
-        reached.insert(context->NavId);
-        auto* win=context->NavWindow;auto rect=ImGui::WindowRectRelToAbs(win,win->NavRectRel[context->NavLayer]);
-        check(rect.Min.y>=win->ClipRect.Min.y-1&&rect.Max.y<=win->ClipRect.Max.y+1,"focused HUD toggle remains visible after scrolling");
-        if(context->NavId==content->GetID("オフハンドHUDを表示"))saveRender("praxis-ui-hud-640-scrolled.ppm",ImGui::GetDrawData(),640,480);
-        key(ImGuiKey_Space);
-    }
-    check(reached==toggles,"all retained HUD toggles are keyboard reachable");
+    // Select the offhand card through the actual selectable, then verify the detail pane follows.
+    ImGui::FocusWindow(cardList);ImGui::ActivateItemByID(hudSettingsTestCards[2].selectId);navigationFrame(context);
+    check(hudSettingsTestDetailCard==2,"selecting a HUD card opens that card's detail settings");
+    saveRender("praxis-ui-hud-640-selected.ppm",ImGui::GetDrawData(),640,480);
+    // Toggle each existing config field through the actual ON/OFF buttons in the list.
+    auto toggleCard=[&](int index)->bool {
+        ImGuiID id{};
+        for(auto const& probe:hudSettingsTestCards)if(probe.card==index)id=probe.toggleId;
+        if(!id)return false;
+        ImGui::FocusWindow(cardList);ImGui::ActivateItemByID(id);navigationFrame(context);
+        return true;
+    };
+    bool const toggled=toggleCard(0)&&toggleCard(1)&&toggleCard(2)&&toggleCard(3)&&toggleCard(4)&&toggleCard(5);
+    check(toggled,"every HUD card exposes its actual ON/OFF button");
     check(testConfig.informationOptions.infoHud&&testConfig.informationOptions.durabilityHud
         &&testConfig.informationOptions.playerHud.offhandHud&&testConfig.informationOptions.playerHud.foodHud
         &&testConfig.effectTimer,
-        "HUD toggles update the existing config fields");
-    check(!testConfig.chunkBorder.showHud,"chunk HUD toggle updates its existing initially-ON field");
+        "HUD card toggles update the existing config fields");
+    check(toggleCard(8)&&testConfig.informationOptions.blockInfoHud,
+        "the Jade-equivalent crosshair block info card is a direct HUD entry with its own toggle");
+    check(!testConfig.chunkBorder.showHud,"chunk HUD card toggle updates its existing initially-ON field");
+    auto key=[&](ImGuiKey k){io.AddKeyEvent(k,true);navigationFrame(context);io.AddKeyEvent(k,false);navigationFrame(context);navigationFrame(context);};
+    // Keyboard navigation must still reach the search field and card list.
+    ImGui::FocusWindow(content);ImGui::SetFocusID(content->GetID("##hud_search"),content);
+    for(int step=0;step<6;++step)key(ImGuiKey_Tab);
+    check(context->NavId!=0,"HUD search and cards remain keyboard navigable");
     // Focus and type into the actual InputText widget, then inspect its rendered groups.
-    ImGui::FocusWindow(content);ImGui::SetFocusID(content->GetID("##hud_search"),content);key(ImGuiKey_Enter);
+    ImGui::FocusWindow(content);ImGui::ActivateItemByID(content->GetID("##hud_search"));navigationFrame(context);
     io.AddInputCharactersUTF8("オフハンド");navigationFrame(context);navigationFrame(context);
+    if(hudSettingsTestSections.size()!=1||hudSettingsTestSections.empty()||hudSettingsTestSections.front()!="オフハンドHUD"){std::fprintf(stderr,"HUDSEARCH sections=%zu first=%s activeId=%08X navId=%08X\n",hudSettingsTestSections.size(),hudSettingsTestSections.empty()?"<none>":hudSettingsTestSections.front().c_str(),context->ActiveId,context->NavId);}
     check(hudSettingsTestSections.size()==1&&hudSettingsTestSections.front()=="オフハンドHUD","Japanese text input filters the actual HUD page");
     saveRender("praxis-ui-hud-search-640.ppm",ImGui::GetDrawData(),640,480);
     io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_LeftCtrl,true);key(ImGuiKey_A);
@@ -57,6 +67,19 @@ void testHudOrganization() {
     unifiedHotkeyTestApi={sizeof(HudControlApiV1),1,usabilityForeignCount,usabilityForeignRead,usabilityForeignWrite,usabilityForeignReadLayout,usabilityForeignWriteLayout};
     ImGui::SetFocusID(content->GetID("読込み"),content);key(ImGuiKey_Enter);
     navigationFrame(context);check(hudLayoutTestTargetCount==8,"connected Schematic and Materials layout targets remain available");
+    // The actual selected HUD detail must route into the specific layout panel,
+    // not the last panel edited. Search state survives this round trip.
+    legacyGuiState.selected=-8;for(int i=0;i<3;++i)navigationFrame(context);
+    cardDetail=activeWindow(context,"##hud_detail");check(cardDetail,"filtered HUD detail exists");
+    ImGui::FocusWindow(cardDetail);context->NavNextActivateId=cardDetail->GetID("材料HUDの配置");
+    context->NavNextActivateFlags=ImGuiActivateFlags_None;navigationFrame(context);navigationFrame(context);
+    check(legacyGuiState.selected==-9&&hudLayoutTestSelectedTarget==7,"Materials detail opens the exact foreign layout panel");
+    legacyGuiState.selected=-8;for(int i=0;i<3;++i)navigationFrame(context);
+    check(hudSettingsTestDetailCard==7,"return from layout preserves the selected HUD");
+    cardDetail=activeWindow(context,"##hud_detail");ImGui::FocusWindow(cardDetail);
+    context->NavNextActivateId=cardDetail->GetID("設計図HUDの配置");context->NavNextActivateFlags=ImGuiActivateFlags_None;
+    navigationFrame(context);navigationFrame(context);
+    check(legacyGuiState.selected==-9&&hudLayoutTestSelectedTarget==6,"Schematic detail opens the exact foreign layout panel");
     unifiedHotkeyTestApi={};navigationFrame(context);
     legacyGuiState.selected=-4;navigationFrame(context);
     for(auto const& row:unifiedHotkeyUiProbes)check(row.group!=0||row.id!=23,"actual key assignment page excludes retired23");

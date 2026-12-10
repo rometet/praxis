@@ -1,4 +1,5 @@
 #include "render/LightOverlay.h"
+#include "core/OverlayLabelBasis.h"
 #include "core/Settings.h"
 #include "gui/GuiBridge.h"
 #include "font/CorporateLogoFont.h"
@@ -16,6 +17,7 @@
 #include "mc/deps/core/resource/ResourceLocation.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/deps/core_graphics/TextureSetLayerType.h"
+#include "mc/deps/shared_types/v1_26_20/block/MaterialType.h"
 #include "mc/deps/minecraft_renderer/framebuilder/dragon/RenderMetadata.h"
 #include "mc/deps/minecraft_renderer/renderer/Mesh.h"
 #include "mc/deps/minecraft_renderer/renderer/MaterialPtr.h"
@@ -66,6 +68,7 @@ using TextureVariant = std::variant<std::monostate, mce::TexturePtr, mce::Client
 std::mutex lightMutex;
 std::unordered_map<Key, LightSample, KeyHash> samples;
 std::unique_ptr<mce::Mesh> lightMesh;
+std::unique_ptr<mce::Mesh> lightOutlineMesh;
 std::unique_ptr<mce::MaterialPtr> lightMaterial;
 std::optional<mce::TexturePtr> lightTexture;
 LightOverlayOptions previousOptions{};
@@ -81,9 +84,10 @@ std::size_t brightnessReads{};
 std::size_t brightnessFailures{};
 bool scanSummaryLogged{};
 bool meshSummaryLogged{};
+bool lightDepthTest{true};
 
 void resetScan() {
-    samples.clear(); lightMesh.reset(); cursor = 0;
+    samples.clear(); lightMesh.reset(); lightOutlineMesh.reset(); cursor = 0;
     anchorValid = false; scanning = true; meshDirty = true; nextRefresh = {};
     scannedCells = surfaceCells = brightnessReads = brightnessFailures = 0;
     scanSummaryLogged = false; meshSummaryLogged = false;
@@ -110,17 +114,30 @@ OffscreenCaptureDescription const& emptyCapture() {
     return empty.get();
 }
 
-bool usableFloor(Block const& floor, Block const& above, LightOverlayOptions const& options) {
+// Bedrock spawn-surface classification from the loaded block state instead of
+// a Java block-name list. A hostile mob needs two air cells and a solid,
+// non-liquid floor that provides full top support. Block::_isSolid and
+// Block::canProvideFullSupport are typed 26.60 SDK calls; material Water/Lava
+// (and plants/fire/portal) can never be a floor even when their collision is
+// non-empty.
+bool usableFloor(BlockSource& source, BlockPos const& feet, LightOverlayOptions const& options) {
+    BlockPos const floorPos{feet.x, feet.y - 1, feet.z};
+    BlockPos const headPos{feet.x, feet.y + 1, feet.z};
+    Block const& above = source.getBlock(feet);
     if (!above.isAir()) return false;
+    if (!source.getBlock(headPos).isAir()) return false;
     if (!options.onlyTopSurface) return true;
+    Block const& floor = source.getBlock(floorPos);
     if (floor.isAir()) return false;
-    auto const& name = floor.getTypeName();
-    static constexpr std::array excluded{"water", "lava", "torch", "redstone", "rail", "carpet", "button",
-        "lever", "pressure_plate", "flower", "sapling", "short_grass", "tall_grass", "tallgrass",
-        "fern", "vine", "sign", "banner", "ladder", "snow_layer", "tripwire"};
-    return std::none_of(excluded.begin(), excluded.end(), [&](char const* token) {
-        return name.find(token) != std::string::npos;
-    });
+    auto const material = floor.getMaterial().mType;
+    using SharedTypes::v1_26_20::MaterialType;
+    if (material == MaterialType::Water || material == MaterialType::Lava
+        || material == MaterialType::Fire || material == MaterialType::Portal
+        || material == MaterialType::Bubble || material == MaterialType::Plant
+        || material == MaterialType::StructureVoid)
+        return false;
+    if (!floor._isSolid()) return false;
+    return floor.canProvideFullSupport(1);
 }
 
 void prune(int x, int y, int z, LightOverlayOptions const& options) {
@@ -151,7 +168,8 @@ void scan(BlockSource& source, LightOverlayOptions const& options) {
         }
         BlockPos const floorPos{x, y - 1, z};
         if (!source.hasChunksAt(floorPos, 0, false)
-            || !usableFloor(source.getBlock(floorPos), source.getBlock(lightPos), options)) {
+            || !source.hasChunksAt(lightPos, 1, false)
+            || !usableFloor(source, lightPos, options)) {
             meshDirty |= samples.erase(key) != 0; continue;
         }
         ++surfaceCells;
@@ -192,7 +210,15 @@ void scan(BlockSource& source, LightOverlayOptions const& options) {
 
 struct LabelQuad {
     Vec3 a{}, b{}, c{}, d{};
+    std::uint32_t color{0xFFF4FAFFu};
 };
+
+void setQuadColor(Tessellator& tessellator, std::uint32_t color, float opacity = 1.0f) {
+    tessellator.color(static_cast<float>(color & 0xff) / 255.0f,
+        static_cast<float>((color >> 8) & 0xff) / 255.0f,
+        static_cast<float>((color >> 16) & 0xff) / 255.0f,
+        static_cast<float>((color >> 24) & 0xff) / 255.0f * std::clamp(opacity, 0.0f, 1.0f));
+}
 
 Vec3 labelPoint(Vec3 const& origin, Vec3 const& right, Vec3 const& down, float x, float y) {
     return {
@@ -202,26 +228,27 @@ Vec3 labelPoint(Vec3 const& origin, Vec3 const& right, Vec3 const& down, float x
     };
 }
 
-bool appendLegacyLabel(
+// MiniHUD's light-level numbers are a texture quad lying flat on the block top
+// (see OverlayRendererLightLevel.renderLightLevelTextureColor: constant y, the
+// quad spans x/z). Praxis keeps the same topology and fixes the orientation to
+// north-up so the digits never spin with the camera, per the user override.
+bool appendFlatLabel(
+    std::vector<LabelQuad>& outlineQuads,
     std::vector<LabelQuad>& quads,
     unsigned level,
     Vec3 const& center,
-    Vec3 const& camera
+    float glyphHeight,
+    std::uint32_t color
 ) {
     char label[16]{};
     std::snprintf(label, sizeof(label), "%u", level);
-    constexpr float glyphHeight = 0.46f;
     constexpr float glyphGap = 0.012f;
+    constexpr float outlinePad = 0.08f;
 
-    Vec3 down{camera.x - center.x, 0.0f, camera.z - center.z};
-    float const length = std::sqrt(down.x * down.x + down.z * down.z);
-    if (!std::isfinite(length) || length < 0.001f) {
-        down = Vec3{0.0f, 0.0f, 1.0f};
-    } else {
-        down.x /= length;
-        down.z /= length;
-    }
-    Vec3 const right{down.z, 0.0f, -down.x};
+    // Fixed world-space orientation: +X right, +Z down (north is up).
+    Vec3 const right{1.0f, 0.0f, 0.0f};
+    Vec3 const down{0.0f, 0.0f, 1.0f};
+    glyphHeight = std::clamp(glyphHeight, 0.46f * 0.6f, 0.46f * 2.0f);
 
     std::size_t const count = std::strlen(label);
     if (!count) return false;
@@ -233,33 +260,129 @@ bool appendLegacyLabel(
     }
 
     Vec3 glyphOrigin{
-        center.x - right.x * (totalWidth * 0.5f) - down.x * (glyphHeight * 0.5f),
+        center.x - totalWidth * 0.5f,
         center.y,
-        center.z - right.z * (totalWidth * 0.5f) - down.z * (glyphHeight * 0.5f)
+        center.z - glyphHeight * 0.5f
+    };
+    auto pushQuad = [&](std::vector<LabelQuad>& target, float x0, float y0, float x1, float y1,
+                        float lift, std::uint32_t quadColor) {
+        auto point = [&](float x, float y) {
+            auto p = labelPoint(glyphOrigin, right, down, x, y);
+            p.y += lift;
+            return p;
+        };
+        // Winding gives +Y so the flat quad faces up under ordinary culling.
+        target.push_back({
+            point(x0 * glyphHeight, y0 * glyphHeight),
+            point(x0 * glyphHeight, y1 * glyphHeight),
+            point(x1 * glyphHeight, y1 * glyphHeight),
+            point(x1 * glyphHeight, y0 * glyphHeight),
+            quadColor
+        });
     };
     for (std::size_t i = 0; i < count; ++i) {
         auto const* glyph = CorporateLogoFont::digitGlyph(label[i]);
         if (!glyph) return false;
         for (auto const& rect : glyph->rects) {
-            quads.push_back({
-                labelPoint(glyphOrigin, right, down, rect.x0 * glyphHeight, rect.y1 * glyphHeight),
-                labelPoint(glyphOrigin, right, down, rect.x1 * glyphHeight, rect.y1 * glyphHeight),
-                labelPoint(glyphOrigin, right, down, rect.x1 * glyphHeight, rect.y0 * glyphHeight),
-                labelPoint(glyphOrigin, right, down, rect.x0 * glyphHeight, rect.y0 * glyphHeight)
-            });
+            pushQuad(outlineQuads, rect.x0 - outlinePad, rect.y0 - outlinePad,
+                     rect.x1 + outlinePad, rect.y1 + outlinePad, -0.0015f, 0);
+            pushQuad(quads, rect.x0, rect.y0, rect.x1, rect.y1, 0.0f, color);
         }
         float const advance = glyph->advance * glyphHeight + glyphGap;
-        glyphOrigin.x += right.x * advance;
-        glyphOrigin.y += right.y * advance;
-        glyphOrigin.z += right.z * advance;
+        glyphOrigin.x += advance;
     }
     return true;
 }
 
+// MiniHUD markers are line geometry on the block top: a square outline or a
+// cross (renderLightLevelSquare / renderLightLevelCross). Both use the same
+// fixed north-up basis and a configurable inset.
+void appendFlatMarker(std::vector<LabelQuad>& quads, Vec3 const& center,
+                      int markerMode, float markerSize, std::uint32_t color) {
+    float const size = std::clamp(markerSize, 0.1f, 1.0f);
+    float const offset1 = (1.0f - size) * 0.5f;
+    float const offset2 = 1.0f - offset1;
+    Vec3 const right{1.0f, 0.0f, 0.0f};
+    Vec3 const down{0.0f, 0.0f, 1.0f};
+    auto point = [&](float x, float y) {
+        auto p = labelPoint(center, right, down, x, y);
+        p.y += 0.002f;
+        return p;
+    };
+    auto segment = [&](float x0, float y0, float x1, float y1) {
+        // A thin flat quad along the segment; markers are world-aligned lines.
+        float const dx = x1 - x0, dz = y1 - y0;
+        float const length = std::sqrt(dx * dx + dz * dz);
+        if (!(length > 0.0f)) return;
+        float const thickness = 0.035f;
+        float const px = -dz / length * thickness * 0.5f;
+        float const pz = dx / length * thickness * 0.5f;
+        quads.push_back({
+            point(x0 + px, y0 + pz),
+            point(x0 - px, y0 - pz),
+            point(x1 - px, y1 - pz),
+            point(x1 + px, y1 + pz),
+            color
+        });
+    };
+    if (markerMode == static_cast<int>(LightMarkerMode::Cross)) {
+        segment(offset1, offset1, offset2, offset2);
+        segment(offset1, offset2, offset2, offset1);
+    } else if (markerMode == static_cast<int>(LightMarkerMode::Square)) {
+        segment(offset1, offset1, offset1, offset2);
+        segment(offset1, offset2, offset2, offset2);
+        segment(offset2, offset2, offset2, offset1);
+        segment(offset2, offset1, offset1, offset1);
+    }
+}
+
+void emitLightLabels(std::vector<LabelQuad>& outlineQuads, std::vector<LabelQuad>& quads,
+                     LightSample const& sample, LightOverlayOptions const& options,
+                     float glyphHeight) {
+    bool const numbers = options.numericDisplay
+        && options.numberMode != static_cast<int>(LightNumberMode::None);
+    bool const markers = options.markerMode == static_cast<int>(LightMarkerMode::Square)
+        || options.markerMode == static_cast<int>(LightMarkerMode::Cross);
+    Vec3 const base{
+        static_cast<float>(sample.x) + 0.5f,
+        static_cast<float>(sample.y) + options.surfaceOffset,
+        static_cast<float>(sample.z) + 0.5f
+    };
+    int const numberMode = options.numberMode;
+    bool const both = numberMode == static_cast<int>(LightNumberMode::Both);
+    if (numbers && (numberMode == static_cast<int>(LightNumberMode::Block) || both)) {
+        Vec3 center = base;
+        if (both) {
+            center.x += options.blockNumberOffsetX;
+            center.z += options.blockNumberOffsetZ;
+        }
+        appendFlatLabel(outlineQuads, quads, sample.block, center, glyphHeight,
+            lightNumberColor(sample, false, options));
+    }
+    if (numbers && (numberMode == static_cast<int>(LightNumberMode::Sky) || both)) {
+        Vec3 center = base;
+        if (both) {
+            center.x += options.skyNumberOffsetX;
+            center.z += options.skyNumberOffsetZ;
+        }
+        appendFlatLabel(outlineQuads, quads, sample.sky, center, glyphHeight,
+            lightNumberColor(sample, true, options));
+    }
+    if (markers && lightMarkerVisible(sample, options)) {
+        appendFlatMarker(quads, base, options.markerMode, options.markerSize,
+            lightMarkerColor(sample, options));
+    }
+}
+
 bool buildBufferedMesh(BaseActorRenderContext& context, LightOverlayOptions const& options) {
     lightMesh.reset();
+    lightOutlineMesh.reset();
     meshDirty = false;
-    if (samples.empty() || !options.numericDisplay) return false;
+    bool const numbers = options.numericDisplay
+        && options.numberMode != static_cast<int>(LightNumberMode::None);
+    bool const markers = options.markerMode == static_cast<int>(LightMarkerMode::Square)
+        || options.markerMode == static_cast<int>(LightMarkerMode::Cross);
+    if (samples.empty() || (!numbers && !markers)) return false;
 
     int const limit = std::min<int>(options.drawBudget, static_cast<int>(samples.size()));
     if (limit <= 0) return false;
@@ -267,48 +390,73 @@ bool buildBufferedMesh(BaseActorRenderContext& context, LightOverlayOptions cons
     auto const& impl = context.mImpl.get();
     if (!impl) return false;
     Vec3 const facingCamera = impl->mCameraPosition.get();
+    (void)facingCamera;
+    float const glyphHeight = overlayLabelGlyphHeight(options.labelScale);
 
     std::vector<LabelQuad> quads;
+    std::vector<LabelQuad> outlineQuads;
     quads.reserve(static_cast<std::size_t>(limit) * 64u);
+    outlineQuads.reserve(static_cast<std::size_t>(limit) * 64u);
 
     int emitted{};
-    for (auto const& [key, sample] : samples) {
-        if (emitted++ >= limit) break;
-        unsigned const level = static_cast<unsigned>(effectiveLight(sample, options));
-        if (level > 15) continue;
-        Vec3 const center{
-            static_cast<float>(sample.x) + 0.5f,
-            static_cast<float>(sample.y) + 0.035f,
-            static_cast<float>(sample.z) + 0.5f
+    // Nearest-first selection instead of the old arbitrary density hash. The
+    // density filter silently dropped valid surfaces at fixed stride; this
+    // keeps the closest drawBudget samples and never invents a sample.
+    std::vector<LightSample const*> ordered;
+    ordered.reserve(samples.size());
+    for (auto const& [key, sample] : samples) ordered.push_back(&sample);
+    std::stable_sort(ordered.begin(), ordered.end(), [&](LightSample const* a, LightSample const* b) {
+        auto const d = [&](LightSample const* s) {
+            double const dx = s->x + 0.5 - anchorPosition.x;
+            double const dy = s->y + 0.5 - anchorPosition.y;
+            double const dz = s->z + 0.5 - anchorPosition.z;
+            return dx * dx + dy * dy + dz * dz;
         };
-        appendLegacyLabel(quads, level, center, facingCamera);
+        return d(a) < d(b);
+    });
+    for (auto const* samplePtr : ordered) {
+        if (emitted++ >= limit) break;
+        auto const& sample = *samplePtr;
+        emitLightLabels(outlineQuads, quads, sample, options, glyphHeight);
     }
     if (quads.empty()) return false;
 
-    auto& t = context.mScreenContext.tessellator;
-    t.begin(
-        Tessellator::DebugContextCallback{},
-        mce::PrimitiveMode::QuadList,
-        static_cast<int>(quads.size() * 4u),
-        false
-    );
-    t.color(0.96f, 0.96f, 0.96f, 1.0f);
-    for (auto const& quad : quads) {
-        t.vertex(quad.a.x, quad.a.y, quad.a.z);
-        t.vertex(quad.b.x, quad.b.y, quad.b.z);
-        t.vertex(quad.c.x, quad.c.y, quad.c.z);
-        t.vertex(quad.d.x, quad.d.y, quad.d.z);
-    }
+    auto buildMesh = [&](std::vector<LabelQuad> const& source, float red, float green, float blue,
+                         float alpha, char const* name) -> std::unique_ptr<mce::Mesh> {
+        if (source.empty()) return {};
+        auto& t = context.mScreenContext.tessellator;
+        t.begin(
+            Tessellator::DebugContextCallback{},
+            mce::PrimitiveMode::QuadList,
+            static_cast<int>(source.size() * 4u),
+            false
+        );
+        for (auto const& quad : source) {
+            // Digits carry their threshold colour; outline quads use the dark
+            // halo colour passed by the caller.
+            if (quad.color) setQuadColor(t, quad.color);
+            else t.color(red, green, blue, alpha);
+            t.vertex(quad.a.x, quad.a.y, quad.a.z);
+            t.vertex(quad.b.x, quad.b.y, quad.b.z);
+            t.vertex(quad.c.x, quad.c.y, quad.c.z);
+            t.vertex(quad.d.x, quad.d.y, quad.d.z);
+        }
+        auto mesh = std::make_unique<mce::Mesh>(t.end(
+            Tessellator::UploadMode::Buffered,
+            name,
+            SupplementaryFieldAutoGenerationMode{0}
+        ));
+        auto const vertices = mesh ? mesh->mVertexCount.get().value_or(0u) : 0u;
+        if (!mesh || !mesh->isValid() || vertices == 0u) return {};
+        return mesh;
+    };
 
-    auto candidate = std::make_unique<mce::Mesh>(t.end(
-        Tessellator::UploadMode::Buffered,
-        "PraxisLightOverlayLegacyGlyphCache",
-        SupplementaryFieldAutoGenerationMode{0}
-    ));
-    auto const vertices = candidate
-        ? candidate->mVertexCount.get().value_or(0u)
-        : 0u;
-    if (!candidate || !candidate->isValid() || vertices == 0u) {
+    auto outline = buildMesh(outlineQuads, 0.0f, 0.0f, 0.0f,
+                             std::clamp(options.labelOpacity * 0.85f, 0.2f, 1.0f),
+                             "PraxisLightOverlayLabelHalo");
+    auto text = buildMesh(quads, 1.0f, 0.98f, 0.94f, options.labelOpacity,
+                          "PraxisLightOverlayLegacyGlyphCache");
+    if (!text) {
         if (!meshSummaryLogged) {
             meshSummaryLogged = true;
             logGuiInfo("LightOverlay buffered mesh unavailable; using immediate fallback.");
@@ -316,16 +464,19 @@ bool buildBufferedMesh(BaseActorRenderContext& context, LightOverlayOptions cons
         return false;
     }
 
-    lightMesh = std::move(candidate);
+    lightOutlineMesh = std::move(outline);
+    lightMesh = std::move(text);
     if (!meshSummaryLogged) {
         meshSummaryLogged = true;
         char message[256]{};
         sprintf_s(
             message,
-            "LightOverlay buffered mesh: samples=%zu quads=%zu vertices=%u",
+            "LightOverlay buffered mesh: samples=%zu quads=%zu haloQuads=%zu vertices=%u scale=%.2f",
             samples.size(),
             quads.size(),
-            vertices
+            outlineQuads.size(),
+            lightMesh->mVertexCount.get().value_or(0u),
+            options.labelScale
         );
         logGuiInfo(message);
     }
@@ -333,7 +484,11 @@ bool buildBufferedMesh(BaseActorRenderContext& context, LightOverlayOptions cons
 }
 
 void renderImmediate(BaseActorRenderContext& context, LightOverlayOptions const& options) {
-    if (samples.empty() || !options.numericDisplay
+    bool const numbers = options.numericDisplay
+        && options.numberMode != static_cast<int>(LightNumberMode::None);
+    bool const markers = options.markerMode == static_cast<int>(LightMarkerMode::Square)
+        || options.markerMode == static_cast<int>(LightMarkerMode::Cross);
+    if (samples.empty() || (!numbers && !markers)
         || !lightMaterial || !lightMaterial->mRenderMaterialInfoPtr.get()) return;
 
     auto const& impl = context.mImpl.get();
@@ -343,20 +498,32 @@ void renderImmediate(BaseActorRenderContext& context, LightOverlayOptions const&
     if (limit <= 0) return;
 
     Vec3 const camera = impl->mCameraPosition.get();
+    float const glyphHeight = overlayLabelGlyphHeight(options.labelScale);
     std::vector<LabelQuad> quads;
+    std::vector<LabelQuad> outlineQuads;
     quads.reserve(static_cast<std::size_t>(limit) * 64u);
+    outlineQuads.reserve(static_cast<std::size_t>(limit) * 64u);
 
     int emitted{};
-    for (auto const& [key, sample] : samples) {
-        if (emitted++ >= limit) break;
-        unsigned const level = static_cast<unsigned>(effectiveLight(sample, options));
-        if (level > 15) continue;
-        Vec3 const center{
-            static_cast<float>(sample.x) + 0.5f,
-            static_cast<float>(sample.y) + 0.035f,
-            static_cast<float>(sample.z) + 0.5f
+    // Nearest-first selection instead of the old arbitrary density hash. The
+    // density filter silently dropped valid surfaces at fixed stride; this
+    // keeps the closest drawBudget samples and never invents a sample.
+    std::vector<LightSample const*> ordered;
+    ordered.reserve(samples.size());
+    for (auto const& [key, sample] : samples) ordered.push_back(&sample);
+    std::stable_sort(ordered.begin(), ordered.end(), [&](LightSample const* a, LightSample const* b) {
+        auto const d = [&](LightSample const* s) {
+            double const dx = s->x + 0.5 - anchorPosition.x;
+            double const dy = s->y + 0.5 - anchorPosition.y;
+            double const dz = s->z + 0.5 - anchorPosition.z;
+            return dx * dx + dy * dy + dz * dz;
         };
-        appendLegacyLabel(quads, level, center, camera);
+        return d(a) < d(b);
+    });
+    for (auto const* samplePtr : ordered) {
+        if (emitted++ >= limit) break;
+        auto const& sample = *samplePtr;
+        emitLightLabels(outlineQuads, quads, sample, options, glyphHeight);
     }
     if (quads.empty()) return;
 
@@ -364,34 +531,40 @@ void renderImmediate(BaseActorRenderContext& context, LightOverlayOptions const&
     matrix.mat->translate(-camera.x, -camera.y, -camera.z);
 
     auto& t = context.mScreenContext.tessellator;
-    t.begin(
-        Tessellator::DebugContextCallback{},
-        mce::PrimitiveMode::QuadList,
-        static_cast<int>(quads.size() * 4u),
-        false
-    );
-    t.color(0.96f, 0.96f, 0.96f, 1.0f);
-    for (auto const& quad : quads) {
-        t.vertex(quad.a.x, quad.a.y, quad.a.z);
-        t.vertex(quad.b.x, quad.b.y, quad.b.z);
-        t.vertex(quad.c.x, quad.c.y, quad.c.z);
-        t.vertex(quad.d.x, quad.d.y, quad.d.z);
-    }
-
-    MeshHelpers::renderMeshImmediately(
-        context.mScreenContext,
-        t,
-        *lightMaterial,
-        emptyCapture()
-    );
+    auto drawQuads = [&](std::vector<LabelQuad> const& source, float red, float green, float blue, float alpha) {
+        if (source.empty()) return;
+        t.begin(
+            Tessellator::DebugContextCallback{},
+            mce::PrimitiveMode::QuadList,
+            static_cast<int>(source.size() * 4u),
+            false
+        );
+        t.color(red, green, blue, alpha);
+        for (auto const& quad : source) {
+            if (quad.color) setQuadColor(t, quad.color);
+            t.vertex(quad.a.x, quad.a.y, quad.a.z);
+            t.vertex(quad.b.x, quad.b.y, quad.b.z);
+            t.vertex(quad.c.x, quad.c.y, quad.c.z);
+            t.vertex(quad.d.x, quad.d.y, quad.d.z);
+        }
+        MeshHelpers::renderMeshImmediately(
+            context.mScreenContext,
+            t,
+            *lightMaterial,
+            emptyCapture()
+        );
+    };
+    drawQuads(outlineQuads, 0.0f, 0.0f, 0.0f,
+              std::clamp(options.labelOpacity * 0.85f, 0.2f, 1.0f));
+    drawQuads(quads, 1.0f, 0.98f, 0.94f, options.labelOpacity);
 
     if (!meshSummaryLogged) {
         meshSummaryLogged = true;
         char message[224]{};
         sprintf_s(message,
-                  "LightOverlay legacy glyph draw: samples=%zu quads=%zu vertices=%zu camera=(%.2f,%.2f,%.2f)",
-                  samples.size(), quads.size(), quads.size() * 4u,
-                  camera.x, camera.y, camera.z);
+                  "LightOverlay legacy glyph draw: samples=%zu quads=%zu haloQuads=%zu camera=(%.2f,%.2f,%.2f) scale=%.2f",
+                  samples.size(), quads.size(), outlineQuads.size(),
+                  camera.x, camera.y, camera.z, options.labelScale);
         logGuiInfo(message);
     }
 }
@@ -407,9 +580,11 @@ void renderLightOverlay(BaseActorRenderContext& context, bool alphaLayer) {
     else availableFeatures.fetch_and(~(1u << static_cast<unsigned>(Feature::LightOverlay)));
     auto current = settings();
     if (!backendReady || !current->on(Feature::LightOverlay)) { resetScan(); return; }
-    if (!lightMaterial || !lightMaterial->mRenderMaterialInfoPtr.get())
+    if (!lightMaterial || !lightMaterial->mRenderMaterialInfoPtr.get()
+        || lightDepthTest != current->lightOptions.depthTest)
         lightMaterial = std::make_unique<mce::MaterialPtr>(mce::RenderMaterialGroup::common(),
-                                                         HashedString{"selection_box"});
+            HashedString{current->lightOptions.depthTest ? "selection_box" : "selection_overlay"});
+    lightDepthTest = current->lightOptions.depthTest;
     if (!lightMaterial || !lightMaterial->mRenderMaterialInfoPtr.get()) {
         availableFeatures.fetch_and(~(1u << static_cast<unsigned>(Feature::LightOverlay)));
         resetScan(); return;
@@ -449,6 +624,17 @@ void renderLightOverlay(BaseActorRenderContext& context, bool alphaLayer) {
             Vec3 const camera = impl->mCameraPosition.get();
             auto matrix = context.mScreenContext.camera.worldMatrixStack.get().push(false);
             matrix.mat->translate(-camera.x, -camera.y, -camera.z);
+            if (lightOutlineMesh && lightOutlineMesh->isValid()) {
+                lightOutlineMesh->renderMesh(
+                    context.mScreenContext,
+                    *lightMaterial,
+                    texture,
+                    0,
+                    lightOutlineMesh->mVertexCount.get().value_or(0u),
+                    emptyCapture(),
+                    nullptr
+                );
+            }
             lightMesh->renderMesh(
                 context.mScreenContext,
                 *lightMaterial,
@@ -470,6 +656,7 @@ void renderLightOverlay(BaseActorRenderContext& context, bool alphaLayer) {
 void clearLightOverlay() noexcept {
     std::lock_guard lock(lightMutex);
     resetScan(); lightMaterial.reset(); lightTexture.reset(); previousGeneration = 0;
+    lightDepthTest = true;
     availableFeatures.fetch_and(~(1u << static_cast<unsigned>(Feature::LightOverlay)));
 }
 } // namespace praxis::companion

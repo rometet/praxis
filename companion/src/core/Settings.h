@@ -1,6 +1,7 @@
 #pragma once
 #include "core/RenderPolicy.h"
 #include "core/ChunkBorderGeometry.h"
+#include "core/ShapeOverlayGeometry.h"
 #include "core/ZoomPolicy.h"
 #include "core/LightOverlayPolicy.h"
 #include "core/RedstoneOverlayPolicy.h"
@@ -8,6 +9,7 @@
 #include "core/ToolProtectionPolicy.h"
 #include "core/FeatureSlots.h"
 #include "core/HotkeyPolicy.h"
+#include "core/CommandKeysConfig.h"
 #include "core/WeaponSwitchPolicy.h"
 #include "core/HandRestockPolicy.h"
 #include "core/InventorySortPolicy.h"
@@ -18,7 +20,6 @@
 #include "core/ToggleSneakSprintPolicy.h"
 #include "core/EffectTimerPolicy.h"
 #include "core/DebugScreenPolicy.h"
-#include "core/ItemScrollerPolicy.h"
 #include "core/FeatureRegistryPolicy.h"
 #include "core/CameraCandidatePolicy.h"
 #include "core/WeatherOptions.h"
@@ -52,6 +53,7 @@ struct Settings {
  float zoomFov=20.0f; float zoomSpeed=12.0f; bool zoomHold=true;
  bool zoomSensitivity=true;
  ChunkBorderOptions chunkBorder{};
+ ShapeOverlayOptions shapeOverlay{};
  ZoomOptions zoomOptions{};
  LightOverlayOptions lightOptions{};
  RedstoneOverlayOptions redstoneOptions{};
@@ -66,11 +68,18 @@ struct Settings {
  ToggleSneakSprintOptions toggleSneakSprint{};
  EffectTimerOptions effectTimer{};
  DebugScreenOptions debugScreen{};
- ItemScrollerOptions itemScroller{};
+ bool quickTradeEnableOnStart{};
+ bool beiItemCatalog{}; // BEI canceled by user (USER-QA-20261125): tolerated, ignored.
+ bool beiRecipeBrowser{}; // BEI canceled by user (USER-QA-20261125): tolerated, ignored.
+ CommandKeysConfig commandKeys{};
  FlexiblePlacementOptions flexiblePlacement{};
  AccuratePlacementOptions accuratePlacement{};
  FastClickOptions fastRightClick{}, fastLeftClick{};
  bool fastBlockPlacement{};
+ bool fastBlockPlacementRemoteAuto{}; // Legacy persisted field; ignored by the one-toggle runtime.
+ int fastBlockPlacementRemoteTicks{3}; // Remote BDS trial cadence; never below the 3-tick safety floor.
+ int pickBlockKey{};            // 0 = unbound by default
+ unsigned pickBlockModifiers{anyModifiers};
  CameraOptions freelookOptions{},freeCameraOptions{};
  WeatherOptions weatherOptions{};
  int zoomActionKey='C',mapToggleActionKey='M';
@@ -89,6 +98,27 @@ inline std::atomic_bool runtimeReady{};
 inline std::atomic_bool frameHudNeeded{};
 inline std::atomic_bool chunkHudPlayerSeen{};
 inline std::atomic<int> chunkHudX{}, chunkHudZ{}, chunkHudInX{}, chunkHudInZ{}, chunkHudY{};
+inline std::atomic<float> playerWorldX{}, playerWorldY{}, playerWorldZ{};
+// Latest client rotation for feature pages that need a "use current angle"
+// action (AngleSnap fixed targets). Read-only UI hint; never authoritative.
+inline std::atomic<float> playerWorldPitch{}, playerWorldYaw{};
 inline std::atomic<unsigned long long> worldGeneration{};
+// Runtime status of the Bedrock-specific technical overlays. The GUI reads
+// these counters and labels the actual data source; they are never used as a
+// claim about server state.
+inline std::atomic<int> technicalSimulationChunks{-1};
+inline std::atomic<int> technicalSimulationSource{}; // 0 none, 1 client Level, 2 manual estimate
+inline std::atomic<int> technicalStructureAreas{};
+inline std::atomic<int> technicalStructureChunks{};
+inline std::atomic<int> technicalBlockGridLines{};
+inline std::atomic<int> technicalSlimeChunks{};
+inline std::atomic_bool technicalOverlayTruncated{};
+inline std::atomic<int> heightmapColumns{};
+inline std::atomic<int> heightmapSource{}; // 0 none, 1 client heightmap, 2 loaded column scan
+inline std::atomic<int> miniHudBlocks{};
+inline std::atomic<int> miniHudFaces{};
+inline std::atomic<int> miniHudRequestedFaces{};
+inline std::atomic_bool miniHudTruncated{};
+inline std::atomic_bool miniHudBlockLimitReached{};
 inline bool featureAvailable(Feature f) noexcept {return static_cast<unsigned>(f)<featureCount&&(availableFeatures.load(std::memory_order_acquire)&featureRegistryBit(static_cast<unsigned>(f)))!=0;}
 }

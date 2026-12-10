@@ -10,7 +10,8 @@ import struct
 import sys
 
 EXPECTED_NAME = "PraxisCompanion"
-EXPECTED_SDK = "26.51.5"
+EXPECTED_SDK = "26.60.8"
+EXPECTED_VERSION = "0.1.7-rc.4"
 
 
 def dll_exports(data: bytes) -> set[str]:
@@ -88,7 +89,7 @@ def verify(package: Path) -> dict:
     if "${" in text:
         raise ValueError("manifest contains unexpanded template variables")
     manifest = json.loads(text)
-    for field, value in {"name": EXPECTED_NAME, "entry": "PraxisCompanion.dll", "type": "native", "platform": "client", "version": "0.1.0"}.items():
+    for field, value in {"name": EXPECTED_NAME, "entry": "PraxisCompanion.dll", "type": "native", "platform": "client", "version": EXPECTED_VERSION}.items():
         if manifest.get(field) != value:
             raise ValueError(f"invalid manifest {field}: {manifest.get(field)!r}")
     dependencies = manifest.get("dependencies", [])

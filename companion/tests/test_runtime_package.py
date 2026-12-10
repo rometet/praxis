@@ -47,15 +47,15 @@ class PackageTests(unittest.TestCase):
         (self.package / "PraxisCompanion.dll").write_bytes(pe_fixture())
         (self.package / "config.example.json").write_bytes((ROOT / "config.example.json").read_bytes())
         manifest = (ROOT / "manifest.json").read_text()
-        for key, value in {"modName": "PraxisCompanion", "modFile": "PraxisCompanion.dll", "modVersion": "0.1.0", "modPlatform": "client"}.items():
+        for key, value in {"modName": "PraxisCompanion", "modFile": "PraxisCompanion.dll", "modVersion": validator.EXPECTED_VERSION, "modPlatform": "client"}.items():
             manifest = manifest.replace("${" + key + "}", value)
         (self.package / "manifest.json").write_text(manifest)
 
     def test_valid_structure(self):
         result = validator.verify(self.package)
         self.assertEqual(result["runtime_game_test"], "NOT_RUN")
-        self.assertEqual(result["levilamina_build_sdk"], "26.51.5")
-        self.assertEqual(result["levilamina_runtime_guard"], "26.51.5")
+        self.assertEqual(result["levilamina_build_sdk"], validator.EXPECTED_SDK)
+        self.assertEqual(result["levilamina_runtime_guard"], validator.EXPECTED_SDK)
         self.assertEqual(len(result["files"]["PraxisCompanion.dll"]), 64)
 
     def test_missing_dll(self):
@@ -105,7 +105,7 @@ class PackageTests(unittest.TestCase):
     def test_levilamina_loader_dependency_is_rejected(self):
         path = self.package / "manifest.json"
         clean = path.read_text()
-        for version in ("26.51.5", "=26.51.5"):
+        for version in (validator.EXPECTED_SDK, "=26.60.8"):
             with self.subTest(version=version):
                 manifest = json.loads(clean)
                 manifest["dependencies"] = [{"name": "LeviLamina", "version": version}]
@@ -115,7 +115,10 @@ class PackageTests(unittest.TestCase):
                 path.write_text(clean)
 
     def test_unexpanded_manifest(self):
-        (self.package / "manifest.json").write_bytes((ROOT / "manifest.json").read_bytes())
+        path = self.package / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["entry"] = "${modFile}"
+        path.write_text(json.dumps(manifest))
         with self.assertRaises(ValueError):
             validator.verify(self.package)
 

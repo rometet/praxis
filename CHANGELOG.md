@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.1.7-rc.4 (release candidate) — 26.60 candidate (2026-12-10)
+
+- Redesigned the two-pane interface, with a dedicated key assignment page and centralized macro key editing.
+- Feature browsing: task-based categories, search and state/favorite filtering, short descriptions and clear detail navigation.
+- HUD configuration and per-panel layout editing, profile deletion confirmation, resource-pack search and settings organization.
+- Includes prior Jade-style crosshair information, AutoTool fixes, technical overlays, MiniHUD, and command-key development. Existing experimental opt-in boundaries remain; retired ItemScroller/BEI functions are not advertised as available.
+
+This is an unreleased source candidate; offline tests do not establish full gameplay acceptance.
+
+## Unreleased (2026-11-27) — second real-device QA implementation
+
+- Removed ItemScroller production UI, runtime, recipe/trade automation and key/config
+  registration. Old `itemScrollerOptions` keys are tolerated and ignored; InventorySort
+  and InventoryTransfer remain independent.
+- AccurateBlockPlacement now aims the native view along the requested piston/observer
+  facing, uses typed block-state prediction, accepts one rotation prime instead of two,
+  skips the prime when no rotation is needed and returns failed transforms to vanilla
+  rather than dropping the click.
+- Reworked crosshair BlockInfo into a native Jade-style top-centre panel with a real
+  item/block icon from the client-tick snapshot, localized name, properties, entity
+  health and compact scale/offset settings.
+- LightOverlay gains threshold colours, spawnability markers, density, surface offset
+  and depth control. RedstoneOverlay gains power colours, density, offset, depth and
+  modern repeater/comparator recognition.
+- FastBlockPlacement separates the persistent enable from the per-world multiplayer
+  safety gate, exposes tripped state/reset and keeps accelerating after movement in
+  offline worlds without reusing a stale hit.
+- MiniHUD replaces the single follower shape with up to eight named, independently
+  toggled player-following or fixed-anchor shapes with outline/surface/filled modes.
+- Local LL 26.60.8 client DLL built; offline policy/headless-UI tests pass. No live
+  Minecraft/BDS validation is claimed.
+
 ## v0.1.7-rc.3 (2026-11-13) — License, source and build privacy maintenance
 
 - Correct the pinned LeviLamina dependency notice to Client 26.60.0 and its

@@ -1,6 +1,8 @@
 # Praxis Client / PraxisCompanion
 
-**Current prerelease: v0.1.7-rc.3** — Minecraft Bedrock for Windows **1.26.60.05**, Windows x64, pinned **LeviLamina Client 26.60.0** (build f28a4b5d).
+> **v0.1.7-rc.4 release candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
+**Previous published prerelease: v0.1.7-rc.3** — Minecraft Bedrock for Windows **1.26.60.05**, Windows x64, pinned **LeviLamina Client 26.60.0** (build f28a4b5d).
 
 Praxis is an independent client-side utility mod. The GUI opens with **F10**. LHolo is installed separately and is required for FlexiblePlacement's native placement bridge (ABI v2).
 
@@ -28,15 +30,16 @@ distributed. See SOURCE_DEPENDENCIES.md and the release's BUILD_INFO.json.
 
 This prerelease adds AutoTool, EffectTimer, ToggleSneakSprint, AngleSnap's
 yaw/pitch *axis locks*, AppleSkin-style food preview, Java F3-style DebugScreen,
-session/persistent DeathLogger, and limited ItemScroller recipe/trade favorites.
+session/persistent DeathLogger, and (historically) limited ItemScroller
+recipe/trade favorites. ItemScroller was removed in the 2026-11-27 QA cycle.
 ToggleSneakSprint and the saturation overlay were specifically re-tested in game
 on 1.26.60.05 after their final fixes; AngleSnap's axis lock and the DebugScreen
 layout/map hiding were also reported working. Full acceptance of every added
 feature is **not** claimed.
 
 **Known limitations:** true angle-increment snapping and LHolo MaterialCollector
-are not implemented. ItemScroller is a limited recipe/trade-favorite helper, not
-a full Java mod port. The AppleSkin overlay needs readable client-side hunger
+are not implemented. ItemScroller was removed (2026-11-27) and is no longer a
+feature. The AppleSkin overlay needs readable client-side hunger
 attributes and the active pack's vanilla hunger sprite. ToggleSneakSprint uses
 Praxis's **existing** native input-extraction hook; no *new* hook is registered.
 The upstream pinned LeviLamina dependency has an existing GitHub Actions build
@@ -45,7 +48,20 @@ checksums are provided with each release.
 
 ## Known limitations
 
-- **AccurateBlockPlacement** and experimental **FastBlockPlacement** remain hidden/disabled in the normal GUI; do not treat them as complete.
+- **AccurateBlockPlacement** and experimental **FastBlockPlacement** remain
+  best-effort. Accurate placement sends a native use transaction with a rotated look;
+  arbitrary server-side facing was not validated and may be rejected or normalized by
+  a server. FastBlockPlacement's per-world multiplayer safety gate is separate from its
+  persistent enable.
+- **ItemScroller was removed** at the user's request (2026-11-27). Its sidebar page,
+  recipe/trade automation and runtime registration are gone; old `itemScrollerOptions`
+  keys are tolerated and ignored. InventorySort/InventoryTransfer are independent and
+  remain.
+- **Jade-style BlockInfo** uses the client-tick snapshot and a real block icon. Entity
+  targets show name/health without a synthetic icon. Item-entity icons are not
+  implemented.
+- **MiniHUD shapes** are named and independently anchored, but filled mode is a bounded
+  surface shell with slice rings, not a volumetric fill.
 - World resource-pack hot reload was verified in a local gameplay path; other screens, servers and pack combinations may behave differently. Do not replace world or pack backups with this feature.
 - Native hot-unload/re-enable is unsupported. Fully restart Minecraft after upgrading or replacing the DLL.
 - Only the pinned Minecraft and compatible LeviLamina Client builds are supported. LHolo is **not bundled**.

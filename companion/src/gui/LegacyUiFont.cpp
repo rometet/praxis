@@ -8,11 +8,15 @@
 
 #include <cstddef>
 #include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace praxis::companion {
 namespace {
+std::mutex sharedFontMutex;
 ImGuiContext* sharedContext{};
 ImFontAtlas* sharedAtlas{};
 ImFont* sharedFont{};
@@ -102,7 +106,10 @@ char const* legacyUiFontDisplayName(LegacyUiFontFamily family) noexcept {
     }
 }
 bool configureLegacyUiFont(LegacyUiFontFamily family, float pixelSize) noexcept {
+    std::lock_guard lock(sharedFontMutex);
     auto& io = ImGui::GetIO();
+    // Standalone owns io.FontDefault directly; only the LHolo initializer arms
+    // the shared-context cache used by LegacyUiScope.
     sharedContext = nullptr;
     sharedAtlas = nullptr;
     sharedFont = nullptr;
@@ -111,6 +118,10 @@ bool configureLegacyUiFont(LegacyUiFontFamily family, float pixelSize) noexcept 
     io.FontDefault = appendLegacyUiFont(family, pixelSize);
     bool const configured = io.FontDefault != nullptr;
     if (!configured) io.FontDefault = io.Fonts->AddFontDefault();
+    // The host draws the Jade text with io.FontDefault when no shared LHolo font
+    // was installed, so this is also the exact measurement font.
+    sharedAtlas = io.Fonts;
+    sharedFont = io.FontDefault;
     return configured;
 }
 
@@ -118,6 +129,7 @@ void initializeSharedLegacyUiFont(void* context) noexcept {
     auto* previous = ImGui::GetCurrentContext();
     auto* requested = static_cast<ImGuiContext*>(context);
     if (!requested) return;
+    std::lock_guard lock(sharedFontMutex);
     ImGui::SetCurrentContext(requested);
     sharedContext = requested;
     sharedAtlas = ImGui::GetIO().Fonts;
@@ -131,6 +143,28 @@ void initializeSharedLegacyUiFont(void* context) noexcept {
         logGuiError("LHolo bridge: embedded Praxis font registration failed");
     }
     ImGui::SetCurrentContext(previous);
+}
+
+bool measureLegacyUiText(std::string_view text, float pixelSize, float& width) noexcept {
+    width = 0.0f;
+    if (text.empty() || !std::isfinite(pixelSize) || pixelSize <= 0.0f) return false;
+    std::lock_guard lock(sharedFontMutex);
+    if (!sharedFont || !sharedAtlas || sharedFont->ContainerAtlas != sharedAtlas) return false;
+    // CalcTextSizeA is a read-only glyph-advance query on this font; it does not
+    // inspect or mutate the current ImGui frame, so the native HUD pass can use
+    // the exact draw metric without switching the host's ImGui context.
+    ImVec2 const measured = sharedFont->CalcTextSizeA(
+        pixelSize, FLT_MAX, 0.0f, text.data(), text.data() + text.size());
+    if (!std::isfinite(measured.x) || measured.x <= 0.0f) return false;
+    width = measured.x;
+    return true;
+}
+
+void clearLegacyUiFontMeasurement() noexcept {
+    std::lock_guard lock(sharedFontMutex);
+    sharedContext = nullptr;
+    sharedAtlas = nullptr;
+    sharedFont = nullptr;
 }
 
 bool sharedLegacyUiFontReady(void* context) noexcept {
