@@ -1,5 +1,7 @@
 # Praxis Client — English Guide
 
+> **26.60 development candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](../RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
 [日本語 / Project home](../README.md) · [Releases](https://github.com/rometet/praxis/releases)
 
 **Praxis Client (PraxisCompanion)** is a utility mod for **Minecraft Bedrock Edition on Windows**, offering building controls, overlays, inventory tools, camera functions, and a configurable GUI. Schematic projection is handled separately by [LHolo](https://github.com/rometet/LHolo).

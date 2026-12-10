@@ -26,6 +26,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <array>
 #include <string>
@@ -38,20 +39,28 @@ std::atomic<std::uint64_t> remoteSuppressionLoggedForWorld{~std::uint64_t{0}};
 // Remote trial is deliberately transient. Every world transition disables it.
 std::atomic_bool remoteTrialEnabled{},remoteTrialStopped{};
 std::atomic<std::uint64_t> observedWorld{},simulationTick{};
+std::atomic<std::uint64_t> autoArmedWorld{};
+std::atomic<std::uint64_t> remoteStoppedAtTick{};
 std::atomic<LocalPlayer*> lastTickPlayer{};
 std::mutex remoteMutex;
-FastPlacementRemoteFence remoteFence{};
+FastPlacementPendingFence remoteFence{};
+std::atomic_uint remoteConsecutiveMisses{};
+std::atomic<std::uint64_t> remoteLastMissTick{};
 struct PendingTrial {
     BlockPos target{};
     std::string predictedType;
     std::uint64_t firstTick{};
 };
-std::array<PendingTrial,16> pending{};
+std::array<PendingTrial,32> pending{};
 std::size_t pendingCount{};
 std::atomic_uint remoteNativeTrialCount{};
 // Native GameMode clock changes are CLIENT-side evidence only, not BDS ACKs.
 std::atomic_uint remoteNativeBuildClockMoved{};
 std::atomic_uint remoteNativeDelayReset{};
+std::atomic_uint remoteNativeLastBuiltMoves{};
+std::atomic_uint remoteNativeAppliedCount{};
+std::atomic_uint remoteConsecutiveNoEffect{};
+std::atomic_bool remoteNoEffectStopLogged{};
 // Exact outgoing sender boundary, NOT server acceptance. The old crashed
 // branch hooked both directions at startup. This one is installed only
 // from a live LocalPlayer tick after the user opts in while in BDS.
@@ -198,6 +207,7 @@ LL_TYPE_INSTANCE_HOOK(FastPlacementContinueHook,ll::memory::HookPriority::Normal
     NativeHookLifetime::Lease lease(nativeHookLifetime());
     sampleTrial(NativeTrialStage::Enter);
     auto vanilla=[&] {origin(support,face,hand,buildDelayScale);};
+    auto vanillaWithScale=[&](float scale) {origin(support,face,hand,scale);};
     if(!lease.admitted()||!installed.load(std::memory_order_acquire)
         || !runtimeReady.load(std::memory_order_acquire)
         || !inputAllowed.load(std::memory_order_acquire)
@@ -230,7 +240,7 @@ LL_TYPE_INSTANCE_HOOK(FastPlacementContinueHook,ll::memory::HookPriority::Normal
         auto const gen=worldGeneration.load(std::memory_order_acquire);
         auto prev=remoteSuppressionLoggedForWorld.load(std::memory_order_relaxed);
         if(prev!=gen && remoteSuppressionLoggedForWorld.compare_exchange_strong(prev,gen))
-            logGuiInfo("FAST_BLOCK_PLACEMENT remote/BDS safety: vanilla default; optional bounded trial OFF");
+            logGuiInfo("FAST_BLOCK_PLACEMENT multiplayer trial not armed yet: ordinary vanilla timing; it auto-arms from the persisted master toggle shortly after join (or right after an OFF/ON toggle)");
         sampleTrial(NativeTrialStage::World);
         vanilla();return;
     }
@@ -290,24 +300,46 @@ LL_TYPE_INSTANCE_HOOK(FastPlacementContinueHook,ll::memory::HookPriority::Normal
     auto admitted=fastPlacementAdmitted(FastPlacementAdmission{
         true,true,true,true,player->isCreative(),true,
         !block.isAir(),supportInteractive,modifier,false});
-    // Only native target, never substitute a synthetic hit result.
-    if(!admitted||hit.mType!=HitResultType::Tile
-        || hit.mBlock!=support || hit.mFacing!=face) {
+    auto const adjacent=adjacentTarget(support,face);
+    // The native GameMode callback's support+face is the authoritative anchor,
+    // but 26.60's BuildContext advances mNextBuildPos while the player drags a
+    // continuous line. Requiring the *adjacent* cell to be air stopped
+    // acceleration after the first block of such a line. Prefer the native
+    // next-build cell when it is a nearby loaded cell; otherwise fall back to
+    // the adjacent cell. This is read-only native state, never synthetic input.
+    auto& buildContext=mBuildContext.get();
+    BlockPos target=adjacent;
+    if(buildContext.mHasBuildDirection) {
+        auto const next=buildContext.mNextBuildPos.get();
+        int const distance=std::max({std::abs(next.x-adjacent.x),
+            std::abs(next.y-adjacent.y),std::abs(next.z-adjacent.z)});
+        if(distance<=2 && region.hasChunksAt(next,0,false)) target=next;
+    }
+    bool nativeTargetValid = !block.isAir() && !supportInteractive
+        && region.hasChunksAt(support,0,false) && region.hasChunksAt(target,0,false)
+        && region.getBlock(target).isAir();
+    {
+        auto const playerPos=player->getPosition();
+        double const dx=target.x+0.5-playerPos.x;
+        double const dy=target.y+0.5-playerPos.y;
+        double const dz=target.z+0.5-playerPos.z;
+        double const reachSq=8.0*8.0; // vanilla interaction reach + one cell margin
+        if(!(dx*dx+dy*dy+dz*dz<=reachSq)) nativeTargetValid=false;
+    }
+    if(!admitted || !nativeTargetValid) {
         sampleTrial(NativeTrialStage::Hit);
         vanilla();return;
     }
     // Never transmit an extra packet or call the native placement twice.
     // For the unproven multiplayer trial, reserve a maximum of one shortened
-    // continuation every three simulation ticks, for a unique support face.
+    // continuation every three simulation ticks, for a unique target/face.
     auto& delay=buildingTickDelay.get();
     auto originalDelay=delay;
-    auto const trialDelay=std::chrono::milliseconds(remote?150:50);
+    auto const cadenceTicks=std::clamp(s->fastBlockPlacementRemoteTicks,3,40);
+    auto const trialDelay=std::chrono::milliseconds(remote?cadenceTicks*50:50);
     if(originalDelay<=trialDelay) {sampleTrial(NativeTrialStage::Delay);vanilla();return;}
-    auto const target=adjacentTarget(support,face);
+    std::uint64_t fenceGen{};
     if(remote) {
-        // A strict unsnapped target: original support/face and empty neighbor.
-        // If native snapping changes target, the original vanilla path wins.
-        if(!region.getBlock(target).isAir()) {sampleTrial(NativeTrialStage::Target);vanilla();return;}
         auto const gen=worldGeneration.load(std::memory_order_acquire);
         auto const tick=simulationTick.load(std::memory_order_acquire);
         bool permit{};
@@ -317,52 +349,118 @@ LL_TYPE_INSTANCE_HOOK(FastPlacementContinueHook,ll::memory::HookPriority::Normal
                 && !remoteTrialStopped.load(std::memory_order_relaxed)
                 && observedWorld.load(std::memory_order_relaxed)==gen
                 && pendingCount<pending.size()
-                && remoteFence.reserve(gen,tick,support.x,support.y,support.z,face);
+                && remoteFence.admit(gen,tick,target.x,target.y,target.z,face,cadenceTicks);
         }
         // Never call a native GameMode operation while holding the state lock.
         if(!permit) {sampleTrial(NativeTrialStage::TickFence);vanilla();return;}
+        fenceGen=gen;
     }
     sampleTrial(NativeTrialStage::Accelerated);
     // Read the native GameMode state around the ORIGINAL method exactly once.
-    // Recomputed delay and the client-side build clock tell us whether the
-    // 150ms field is respected and whether native placement actually starts.
+    // The round-3 experiment only shortened buildingTickDelay and the
+    // buildDelayScale argument; the real-device result was
+    // nativeBuildClockUpdates=0, so the continuation gate was never entered.
+    // Use the gate's own native clock: move mLastBuildTime back by the trial
+    // delay so the next native continuation is due, then restore the original
+    // clock if the call demonstrably placed nothing. This is the same native
+    // field the GameMode itself maintains; no packet, no extra placement call,
+    // no reach change and no second invocation.
     auto const beforeBuildClock=mLastBuildTime.get();
+    bool const hadLastBuilt=buildContext.mHasLastBuiltPosition;
+    auto const beforeLastBuilt=buildContext.mLastBuiltBlockPosition.get();
+    float const trialScale=fastPlacementTrialScale(
+        static_cast<float>(originalDelay.count()),static_cast<float>(trialDelay.count()));
     delay=trialDelay;
-    try {vanilla();} catch (...) {delay=originalDelay;throw;}
+    mLastBuildTime.get()=std::chrono::steady_clock::now()-trialDelay;
+    try {vanillaWithScale(buildDelayScale*trialScale);}
+    catch (...) {delay=originalDelay;mLastBuildTime.get()=beforeBuildClock;throw;}
     auto const nativeDelayAfter=delay;
     auto const afterBuildClock=mLastBuildTime.get();
     delay=originalDelay;
-    ++accepted;
+    bool const lastBuiltMoved=buildContext.mHasLastBuiltPosition
+        && (!hadLastBuilt || beforeLastBuilt!=buildContext.mLastBuiltBlockPosition.get());
+    bool const destinationOccupied=!region.getBlock(target).isAir();
+    bool const nativeEffect=fastPlacementNativeEffectDetailed(
+        afterBuildClock!=beforeBuildClock,destinationOccupied,lastBuiltMoved);
+    // The callback may only update BuildContext and leave the clock alone. A
+    // forced clock must never leak into vanilla ticks: if the native call did
+    // not update it, restore the previous value on a no-op and set it to the
+    // actual placement time on success (never leave a stale past timestamp).
+    if(afterBuildClock==beforeBuildClock)
+        mLastBuildTime.get()=nativeEffect
+            ?std::chrono::steady_clock::time_point{std::chrono::steady_clock::now()}
+            :beforeBuildClock;
     if(remote) {
         ++remoteNativeTrialCount;
         if(afterBuildClock!=beforeBuildClock)
             ++remoteNativeBuildClockMoved;
+        if(lastBuiltMoved) ++remoteNativeLastBuiltMoves;
         if(nativeDelayAfter!=trialDelay)
             ++remoteNativeDelayReset;
-        // The observed local placement is *predicted*, not server-confirmed.
-        // Store only exact, unsnapped full-cube targets and trip if they revert.
-        auto const& predicted=region.getBlock(target);
-        if(!predicted.isAir() && fastPlacementFullCube(predicted.getTypeName())) {
+        if(nativeEffect) ++remoteNativeAppliedCount;
+        if(nativeEffect) {
             std::lock_guard lock(remoteMutex);
-            if(pendingCount<pending.size()) {
-                pending[pendingCount++]={target,predicted.getTypeName(),
+            // The observed local placement is *predicted*, not server-confirmed.
+            // Store only exact, unsnapped full-cube targets and trip if they revert.
+            BlockPos const placedCell=lastBuiltMoved
+                ?buildContext.mLastBuiltBlockPosition.get():target;
+            auto const& predicted=region.getBlock(placedCell);
+            if(!predicted.isAir() && fastPlacementFullCube(predicted.getTypeName())
+                && pendingCount<pending.size()) {
+                pending[pendingCount++]={placedCell,predicted.getTypeName(),
                     simulationTick.load(std::memory_order_relaxed)};
+            }
+            remoteConsecutiveNoEffect.store(0,std::memory_order_relaxed);
+        } else {
+            // No build clock movement and an empty destination: this native
+            // attempt was a no-op. Release the reservation so the same
+            // support+face can be retried after the cadence floor instead of
+            // being fence-rejected for the whole 64-tick pending window. This
+            // was the dominant round-3 real-device symptom (fence=93 /
+            // accelerated=1).
+            auto const misses=remoteConsecutiveNoEffect.fetch_add(1,std::memory_order_acq_rel)+1;
+            bool stopNow=misses>=fastPlacementNoEffectStopLimit;
+            {
+                std::lock_guard lock(remoteMutex);
+                remoteFence.release(fenceGen,target.x,target.y,target.z,face);
+                if(stopNow) {
+                    remoteTrialStopped.store(true,std::memory_order_release);
+                    remoteTrialEnabled.store(false,std::memory_order_release);
+                    autoArmedWorld.store(fenceGen,std::memory_order_release);
+                    remoteStoppedAtTick.store(simulationTick.load(std::memory_order_relaxed),
+                        std::memory_order_release);
+                    clearTrialLocked();
+                }
+            }
+            if(stopNow && !remoteNoEffectStopLogged.exchange(true,std::memory_order_acq_rel)) {
+                char text[430]{};
+                std::snprintf(text,sizeof(text),
+                    "FAST_BLOCK_NATIVE_NO_EFFECT: %u native continuation attempts changed neither the "
+                    "GameMode build clock, the BuildContext last-built position, nor the destination block "
+                    "(originalDelayMs=%lld trialDelayMs=%lld); vanilla timing restored for this world. "
+                    "No packet was forged. Toggle the master OFF/ON to retry.",
+                    misses,static_cast<long long>(originalDelay.count()),
+                    static_cast<long long>(trialDelay.count()));
+                logGuiInfo(text);
             }
         }
         if(remoteNativeTrialCount.load(std::memory_order_relaxed)%10==1) {
-            char line[310]{};
+            char line[350]{};
             std::snprintf(line,sizeof(line),
-                "FAST_BLOCK_BDS_TRIAL originalDelayMs=%lld trialDelayMs=150 nativeAfterMs=%lld uniqueNativeCalls=%u nativeBuildClockUpdates=%u nativeDelayOverwrites=%u pendingPredictions=%u (not server ACK)",
+                "FAST_BLOCK_BDS_TRIAL originalDelayMs=%lld trialDelayMs=%lld nativeAfterMs=%lld buildScale=%.3f uniqueNativeCalls=%u nativeApplied=%u nativeBuildClockUpdates=%u nativeLastBuiltMoves=%u nativeDelayOverwrites=%u pendingPredictions=%u (not server ACK)",
                 static_cast<long long>(originalDelay.count()),
-                static_cast<long long>(nativeDelayAfter.count()),
+                static_cast<long long>(trialDelay.count()),
+                static_cast<long long>(nativeDelayAfter.count()),trialScale,
                 remoteNativeTrialCount.load(std::memory_order_relaxed),
+                remoteNativeAppliedCount.load(std::memory_order_relaxed),
                 remoteNativeBuildClockMoved.load(std::memory_order_relaxed),
+                remoteNativeLastBuiltMoves.load(std::memory_order_relaxed),
                 remoteNativeDelayReset.load(std::memory_order_relaxed),
                 unsigned([&]{std::lock_guard lock(remoteMutex);return pendingCount;}()));
             logGuiInfo(line);
         }
-    } else if(accepted.load(std::memory_order_relaxed)%100==1)
-        logGuiInfo("FAST_BLOCK_PLACEMENT offline original native 50ms continuation (not server ACK)");
+    } else if(nativeEffect && ++accepted%100==1)
+        logGuiInfo("FAST_BLOCK_PLACEMENT offline native build observed (not server ACK)");
 }
 } // namespace
 void installFastBlockPlacement() noexcept {
@@ -375,8 +473,12 @@ void installFastBlockPlacement() noexcept {
     installed.store(true,std::memory_order_release);
     remoteTrialEnabled.store(false);
     remoteTrialStopped.store(false);
+    remoteConsecutiveNoEffect.store(0);
+    remoteNoEffectStopLogged.store(false);
     observedWorld.store(0);
     simulationTick.store(0);
+    autoArmedWorld.store(0);
+    remoteStoppedAtTick.store(0);
     lastTickPlayer.store(nullptr);
     wireRequested.store(false,std::memory_order_release);
 }
@@ -387,12 +489,18 @@ void setFastBlockPlacementRemoteTrial(bool enabled) noexcept {
         remoteTrialEnabled.store(false,std::memory_order_release);
         return;
     }
-    // Once rollback has been observed, no re-arming in this world.
+    // A stored rollback latch does not permanently lock the world; the master
+    // OFF/ON path clears it before calling this diagnostic helper.
     if(remoteTrialStopped.load(std::memory_order_relaxed))return;
     resetTrialCounters();
     remoteNativeTrialCount.store(0,std::memory_order_relaxed);
     remoteNativeBuildClockMoved.store(0,std::memory_order_relaxed);
+    remoteNativeLastBuiltMoves.store(0,std::memory_order_relaxed);
     remoteNativeDelayReset.store(0,std::memory_order_relaxed);
+    remoteNativeAppliedCount.store(0,std::memory_order_relaxed);
+    remoteConsecutiveNoEffect.store(0,std::memory_order_relaxed);
+    remoteNoEffectStopLogged.store(false,std::memory_order_relaxed);
+    remoteStoppedAtTick.store(0,std::memory_order_relaxed);
     remoteTrialEnabled.store(true,std::memory_order_release);
     logGuiInfo("FAST_BLOCK_BDS_TRIAL 150ms / 3 sim tick experiment armed (no server ACK); disable immediately on ghosts");
 }
@@ -401,6 +509,22 @@ bool fastBlockPlacementRemoteTrial() noexcept {
 }
 bool fastBlockPlacementRemoteTrialTripped() noexcept {
     return remoteTrialStopped.load(std::memory_order_acquire);
+}
+bool fastBlockPlacementNativeTimingRejected() noexcept {
+    return remoteNoEffectStopLogged.load(std::memory_order_acquire);
+}
+void resetFastBlockPlacementRemoteSafety() noexcept {
+    std::lock_guard lock(remoteMutex);
+    remoteTrialEnabled.store(false,std::memory_order_release);
+    remoteTrialStopped.store(false,std::memory_order_release);
+    autoArmedWorld.store(0,std::memory_order_release);
+    remoteStoppedAtTick.store(0,std::memory_order_release);
+    remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
+    remoteLastMissTick.store(0,std::memory_order_relaxed);
+    remoteConsecutiveNoEffect.store(0,std::memory_order_relaxed);
+    remoteNoEffectStopLogged.store(false,std::memory_order_relaxed);
+    clearTrialLocked();
+    logGuiInfo("FAST_BLOCK_PLACEMENT multiplayer session safety reset; acceleration stays off until armed");
 }
 void setFastBlockPlacementWireProbe(bool enabled) noexcept {
     if(wireHookFailed.load(std::memory_order_acquire))return;
@@ -435,6 +559,10 @@ void tickFastBlockPlacement(LocalPlayer& player) noexcept {
         remoteTrialStopped.store(false,std::memory_order_release);
         wireRequested.store(false,std::memory_order_release);
         simulationTick.store(0,std::memory_order_release);
+        autoArmedWorld.store(0,std::memory_order_release);
+        remoteStoppedAtTick.store(0,std::memory_order_release);
+        remoteConsecutiveNoEffect.store(0,std::memory_order_relaxed);
+        remoteNoEffectStopLogged.store(false,std::memory_order_relaxed);
         clearTrialLocked();
         return;
     }
@@ -465,34 +593,102 @@ void tickFastBlockPlacement(LocalPlayer& player) noexcept {
             reportWireProbe();
         }
     }
-    // The master toggle may have been disabled while the trial was armed.
-    // Disarm instead of silently resuming it if the master is reenabled.
+    // The persisted master toggle is the only user-facing enable control.
+    // Turning it OFF disarms immediately and clears this world's latch, so a
+    // later OFF/ON retry can re-arm without a second hidden opt-in.
     auto s=settings();
     if(!s || !s->fastBlockPlacement) {
         if(remoteTrialEnabled.exchange(false,std::memory_order_acq_rel)) {
             std::lock_guard lock(remoteMutex);
             clearTrialLocked();
         }
+        autoArmedWorld.store(0,std::memory_order_release);
+        remoteTrialStopped.store(false,std::memory_order_release);
+        remoteStoppedAtTick.store(0,std::memory_order_release);
+        remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
         return;
+    }
+    // Master ON: after joining a multiplayer world, arm the same per-target /
+    // 3-tick safety fence automatically. An observed rollback still restores
+    // vanilla timing immediately, then retries only after a bounded cooldown
+    // (or immediately after the user toggles OFF/ON).
+    if(tick>=5) {
+        auto client=ll::service::getClientInstance();
+        bool const remote=client && remoteNetwork(*client);
+        auto const stopped=remoteTrialStopped.load(std::memory_order_acquire);
+        auto const stoppedAt=remoteStoppedAtTick.load(std::memory_order_acquire);
+        if(fastPlacementAutoArmAllowed(true,remote,
+                remoteTrialEnabled.load(std::memory_order_acquire),stopped,stoppedAt,
+                tick,autoArmedWorld.load(std::memory_order_acquire),gen)) {
+            if(client && client->getLocalPlayer()==&player
+                && client->getClientInstanceState()==ClientInstanceState::Playing
+                && remoteNetwork(*client) && inputAllowed.load()
+                && !guiInputCaptured()) {
+                auto prevArmed=autoArmedWorld.exchange(gen,std::memory_order_acq_rel);
+                if(prevArmed!=gen) {
+                    resetTrialCounters();
+                    remoteNativeTrialCount.store(0,std::memory_order_relaxed);
+                    remoteNativeBuildClockMoved.store(0,std::memory_order_relaxed);
+                    remoteNativeDelayReset.store(0,std::memory_order_relaxed);
+                    remoteNativeAppliedCount.store(0,std::memory_order_relaxed);
+                    remoteConsecutiveNoEffect.store(0,std::memory_order_relaxed);
+                    remoteNoEffectStopLogged.store(false,std::memory_order_relaxed);
+                    remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
+                    remoteTrialStopped.store(false,std::memory_order_release);
+                    remoteStoppedAtTick.store(0,std::memory_order_release);
+                    remoteTrialEnabled.store(true,std::memory_order_release);
+                    logGuiInfo("FAST_BLOCK_BDS_TRIAL armed from the persisted master toggle after world join (3 tick floor, no server ACK)");
+                }
+            }
+        }
     }
     if(!remoteTrialEnabled.load(std::memory_order_acquire))return;
     reportTrialGateState(player,tick);
     try {
         std::lock_guard lock(remoteMutex);
         auto& region=player.getDimensionBlockSource();
+        bool tripped=false;
         for(std::size_t i=0;i<pendingCount;) {
             auto& check=pending[i];
-            if(region.getBlock(check.target).getTypeName()!=check.predictedType) {
-                remoteTrialStopped.store(true,std::memory_order_release);
-                remoteTrialEnabled.store(false,std::memory_order_release);
-                clearTrialLocked();
-                logGuiInfo("FAST_BLOCK_BDS_TRIAL AUTO-STOP: predicted block reverted; vanilla timing restored for this world");
-                return;
+            auto const currentType=region.getBlock(check.target).getTypeName();
+            if(currentType==check.predictedType) {
+                // Confirmed client-side placement; reset the rejection streak.
+                remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
+                pending[i]=std::move(pending[--pendingCount]);
+                continue;
+            }
+            if(tick>check.firstTick && tick-check.firstTick>=3) {
+                if(region.getBlock(check.target).isAir()) {
+                    // Still air after the client prediction window: a missed or
+                    // server-rejected placement, not a stale hit while moving.
+                    auto const misses=remoteConsecutiveMisses.fetch_add(1,std::memory_order_acq_rel)+1;
+                    remoteLastMissTick.store(tick,std::memory_order_release);
+                    if(misses>=3) tripped=true;
+                }
+                // A different non-air block is an ordinary user/world change;
+                // drop the prediction without blaming the server.
+                pending[i]=std::move(pending[--pendingCount]);
+                continue;
             }
             if(tick>check.firstTick && tick-check.firstTick>=32) {
                 pending[i]=std::move(pending[--pendingCount]);
             } else ++i;
         }
+        auto const lastMiss=remoteLastMissTick.load(std::memory_order_acquire);
+        if(tripped && !(lastMiss && tick>lastMiss && tick-lastMiss>120)) {
+            remoteTrialStopped.store(true,std::memory_order_release);
+            remoteTrialEnabled.store(false,std::memory_order_release);
+            remoteStoppedAtTick.store(tick,std::memory_order_release);
+            // Re-arm may be attempted after the bounded cooldown, or immediately
+            // after the user turns the master toggle OFF and ON.
+            autoArmedWorld.store(0,std::memory_order_release);
+            clearTrialLocked();
+            logGuiInfo("FAST_BLOCK_BDS_TRIAL AUTO-STOP: three consecutive placements were not confirmed "
+                "(server rejection or prediction miss); vanilla timing restored and a bounded retry is allowed");
+            return;
+        }
+        if(lastMiss && tick>lastMiss && tick-lastMiss>120)
+            remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
     } catch(...) {
         std::lock_guard lock(remoteMutex);
         remoteTrialStopped.store(true,std::memory_order_release);
@@ -503,6 +699,9 @@ void tickFastBlockPlacement(LocalPlayer& player) noexcept {
 void removeFastBlockPlacement() noexcept {
     installed.store(false,std::memory_order_release);
     remoteTrialEnabled.store(false,std::memory_order_release);
+    remoteTrialStopped.store(false,std::memory_order_release);
+    autoArmedWorld.store(0,std::memory_order_release);
+    remoteStoppedAtTick.store(0,std::memory_order_release);
     wireRequested.store(false,std::memory_order_release);
     lastTickPlayer.store(nullptr,std::memory_order_release);
     {

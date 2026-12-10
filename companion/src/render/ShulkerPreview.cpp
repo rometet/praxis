@@ -1,5 +1,6 @@
 #include "render/ShulkerPreview.h"
 #include "render/NativeDurabilityHud.h"
+#include "render/BlockInfoHud.h"
 #include "render/PlayerHud.h"
 #include <Windows.h>
 #ifdef small
@@ -1257,6 +1258,7 @@ void onUiRender(ll::event::AfterUIRenderEvent& event) {
     packs::WorldPackParticipant::Lease resourceLease(packs::praxisWorldParticipant(),true);
     if(!resourceLease.admitted())return;
     drawNativeDurabilityHud(event);
+    drawNativeBlockInfoHud(event);
     drawNativeOffhandHud(event);
     drawNativeAppleSkinHud(event);
     refreshExactInspection(event);

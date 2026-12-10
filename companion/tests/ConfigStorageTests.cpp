@@ -44,6 +44,109 @@ int main() {
     check(startConfigStorage(root/"config.json"),"profile operations worker start");
     check(queueConfigSave(c,root/"profiles/A.json"),"accept profile save");
     check(stopConfigStorage(),"profile save joined");
+
+    // CommandKeys persistence through the same production worker: full 32x8
+    // capacity, exact 0-vs-Any modifiers, per-macro hold/conflict and enable
+    // state must survive an actual serialize -> file -> deserialize round trip.
+    {
+        RuntimeConfig keys = c;
+        keys.commandKeys.enableOnStart = true;
+        for (unsigned slot = 0; slot < commandKeysSlots; ++slot) {
+            keys.commandKeys.names[slot] = "macro" + std::to_string(slot);
+            keys.commandKeys.keys[slot] = static_cast<int>('A' + slot % 26);
+            keys.commandKeys.modifiers[slot] = slot % 2 ? 8u : 0u;
+            keys.commandKeys.modes[slot] = slot % 3 == 0 ? 2u : 0u;
+            keys.commandKeys.delays[slot] = 100 + slot;
+            keys.commandKeys.repeats[slot] = slot % 3 == 0 ? 2u : 1u;
+            keys.commandKeys.holds[slot] = slot % 3 == 0;
+            keys.commandKeys.conflicts[slot] = slot % 2 ? 1u : 0u;
+            std::string commands;
+            for (unsigned line = 0; line < commandKeysCommandsMax; ++line) {
+                if (line) commands.push_back('\n');
+                commands += "/say " + std::to_string(slot) + "-" + std::to_string(line);
+            }
+            keys.commandKeys.commands[slot] = commands;
+        }
+        check(validCommandKeysConfig(keys.commandKeys), "in-memory CommandKeys profile valid");
+        check(startConfigStorage(root/"config.json")
+            && queueConfigSave(keys,root/"CommandKeys.json")
+            && stopConfigStorage(), "CommandKeys profile admitted and saved");
+        check(startConfigStorage(root/"config.json")
+            && queueProfileLoad(root/"CommandKeys.json",44)
+            && stopConfigStorage(), "CommandKeys profile reload admitted");
+        auto keyProfile = takeLoadedProfile();
+        check(keyProfile && keyProfile->config.commandKeys == keys.commandKeys,
+            "CommandKeys 32x8 profile, exact modifiers, hold and conflict survive the real worker");
+        check(keyProfile && keyProfile->config.commandKeys.enableOnStart,
+            "CommandKeys persisted enable toggle survives restart decode");
+        auto keyMacros = keyProfile ? commandKeysFromConfig(keyProfile->config.commandKeys) : std::vector<CommandKeyMacro>{};
+        check(keyMacros.size() == commandKeysSlots
+            && keyMacros[0].hotkey.modifiers == 0u
+            && keyMacros[1].hotkey.modifiers == anyModifiers
+            && keyMacros[0].repeatWhileHeld
+            && keyMacros[0].payloads.size() == commandKeysCommandsMax,
+            "CommandKeys runtime macros retain exact hotkeys, hold and all eight payloads");
+    }
+    // Old profiles may contain master=true with the retired remote-auto field
+    // false. The master switch is the sole enable control and must survive.
+    {
+        RuntimeConfig fbp = c;
+        fbp.fastBlockPlacement = true;
+        fbp.fastBlockPlacementRemoteAuto = false;
+        check(startConfigStorage(root/"config.json")
+            && queueConfigSave(fbp,root/"FastBlockPlacement.json")
+            && stopConfigStorage(), "old FastBlockPlacement master profile saves");
+        check(startConfigStorage(root/"config.json")
+            && queueProfileLoad(root/"FastBlockPlacement.json",46)
+            && stopConfigStorage(), "old FastBlockPlacement master profile loads");
+        auto loadedFbp = takeLoadedProfile();
+        check(loadedFbp && loadedFbp->config.fastBlockPlacement
+            && !loadedFbp->config.fastBlockPlacementRemoteAuto,
+            "master ON with retired auto=false is preserved for the one-toggle runtime");
+        auto published = loadedFbp ? runtimeSettings(loadedFbp->config,kAllRenderPasses)
+                                   : Settings{};
+        check(!published.fastBlockPlacement,
+            "round-5 quarantine keeps a saved master ON inert without the explicit opt-in");
+        if (loadedFbp) loadedFbp->config.experimentalFeaturesEnabled = true;
+        auto optedIn = loadedFbp ? runtimeSettings(loadedFbp->config,kAllRenderPasses)
+                                 : Settings{};
+        check(optedIn.fastBlockPlacement,
+            "the explicit experimental opt-in publishes the preserved master ON");
+    }
+
+    // Original 8-slot schema: pad to 32 and keep the old "0 means Any" meaning
+    // only for documents without the version marker.
+    {
+        nlohmann::ordered_json legacy{{"version",2},{"keybinds",std::vector<int>(featureCount,0)},
+            {"keybindModifiers",std::vector<unsigned>(featureCount,8)}};
+        legacy["commandKeys"] = {
+            {"enableOnStart",true},
+            {"names",std::vector<std::string>{"old","","","","","","",""}},
+            {"keys",std::vector<int>{'G',0,0,0,0,0,0,0}},
+            {"modifiers",std::vector<unsigned>{0,0,0,0,0,0,0,0}},
+            {"modes",std::vector<unsigned>{0,0,0,0,0,0,0,0}},
+            {"delays",std::vector<unsigned>{250,0,0,0,0,0,0,0}},
+            {"repeats",std::vector<unsigned>{1,0,0,0,0,0,0,0}},
+            {"commands",std::vector<std::string>{"/say legacy","","","","","","",""}}
+        };
+        {std::ofstream out(root/"CommandKeysLegacy.json");out<<legacy.dump();}
+        check(startConfigStorage(root/"config.json")
+            && queueProfileLoad(root/"CommandKeysLegacy.json",45)
+            && stopConfigStorage(), "old eight-slot CommandKeys profile loads");
+        auto legacyKeys = takeLoadedProfile();
+        check(legacyKeys && legacyKeys->config.commandKeys.layoutVersion == commandKeysSchemaVersion
+            && legacyKeys->config.commandKeys.keys.size() == commandKeysSlots,
+            "old CommandKeys schema is padded to the full 32-slot capacity");
+        check(legacyKeys && legacyKeys->config.commandKeys.modifiers[0] == anyModifiers,
+            "old zero modifier keeps its historical Any meaning after migration");
+        auto legacyMacros = legacyKeys ? commandKeysFromConfig(legacyKeys->config.commandKeys)
+                                       : std::vector<CommandKeyMacro>{};
+        check(legacyMacros.size() == 1 && legacyMacros[0].hotkey.key == 'G'
+            && legacyMacros[0].hotkey.modifiers == anyModifiers
+            && legacyMacros[0].payloads[0] == "/say legacy",
+            "migrated old CommandKeys macro remains exactly usable");
+    }
+
     check(startConfigStorage(root/"config.json"),"profile read worker start");
     check(queueProfileLoad(root/"profiles/A.json",42),"profile read admitted");
     check(stopConfigStorage(),"profile read joined");

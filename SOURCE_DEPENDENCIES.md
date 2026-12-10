@@ -1,5 +1,18 @@
 # Dependency source, provenance and corresponding-source access
 
+## Current 26.60 source candidate (2026-12-10)
+
+The client build declarations now select LeviLamina **26.60.8** with client
+bedrockdata **v26.60.5-client.16**. The public LeviLamina tag `v26.60.8`
+resolves to `db7ea1f1a964baa9c9612845ea60575d76a012ec` (verified by Git remote tag lookup).
+Source: https://github.com/LiteLDev/LeviLamina/tree/db7ea1f1a964baa9c9612845ea60575d76a012ec
+
+The tag lookup is not by itself proof of correspondence between the local SDK
+package binaries and upstream source. Verify the exact SDK build provenance,
+linked dependency source/notice inventory and any required source archives before
+publishing a binary. Preserve historical release metadata below for its original
+versions; it does not identify the current candidate's binary.
+
 PraxisCompanion `v0.1.7-rc.3` — Windows x64 / Minecraft Bedrock for Windows `1.26.60.05`.
 
 ## Exact source for the distributed binary

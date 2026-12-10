@@ -1,3 +1,9 @@
+# Unreleased 26.60 source candidate
+
+See [RELEASE_CANDIDATE.md](RELEASE_CANDIDATE.md) for the current build target and publication gates. The following instructions describe previous releases only.
+
+---
+
 # Current v0.1.7-rc.3 source build
 
 Minecraft Bedrock for Windows **1.26.60.05**; LeviLamina Client **26.60.0** (pinned f28a4b5d); Windows x64.

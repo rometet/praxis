@@ -1,6 +1,7 @@
 #include "platform/FlexiblePlacement.h"
 #include "platform/Native.h"
 #include "core/FlexiblePlacementPolicy.h"
+#include "core/StandalonePlacementDeliveryPolicy.h"
 #include "core/FlexibleOverlayCameraGeometry.h"
 #include "core/AccuratePlacementPolicy.h"
 #include "core/FlexibleStairPlacementPolicy.h"
@@ -41,6 +42,15 @@
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/gamemode/GameMode.h"
+#include "mc/entity/components/PackedItemUseLegacyInventoryTransaction.h"
+#include "mc/network/LoopbackPacketSender.h"
+#include "mc/network/packet/InventoryTransactionPacketPayload.h"
+#include "mc/network/packet/LegacySetSlot.h"
+#include "mc/network/packet/PlayerAuthInputPacket.h"
+#include "mc/world/inventory/transaction/ComplexInventoryTransaction.h"
+#include "mc/world/inventory/transaction/InventoryAction.h"
+#include "mc/world/inventory/transaction/InventoryTransactionItemGroup.h"
+#include "mc/world/inventory/transaction/ItemUseInventoryTransaction.h"
 #include "mc/world/gamemode/InteractionResult.h"
 #include "mc/world/item/HandSlot.h"
 #include "mc/world/item/ItemStack.h"
@@ -48,6 +58,8 @@
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/BlockProperty.h"
+#include "mc/world/level/block/states/BuiltInBlockStates.h"
+#include "mc/world/Direction.h"
 #include "mc/world/phys/HitResult.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/nbt/ByteTag.h"
@@ -66,6 +78,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <thread>
+#include <type_traits>
 
 namespace praxis::companion {
 namespace {
@@ -283,12 +297,230 @@ void clearOverlayLocked() noexcept { liveOverlay = {}; }
 
 InteractionResult safeFlexibleFailure() noexcept { return InteractionResult{false, false}; }
 
+
+// Standalone fallback, adapted from LHolo e226d71
+// src/place/PlacementRotationDelivery.cpp (GPL-3.0). Use the same SDK
+// transaction representation and existing native AuthInput delivery protocol.
+// LHolo, when installed, keeps its previously established ownership path.
+// A forwarded request is NOT evidence that a server accepted placement.
+struct StandalonePending {
+    LocalPlayer* player{};
+    std::thread::id thread{};
+    std::uint64_t epoch{},expires{};
+    lholo_abi::FlexiblePlacementRequestV2 request{};
+    FlexibleCell destination{};
+    ItemStack item;
+    unsigned modes{},accurateActions{};
+    bool accurate{};
+    std::unique_ptr<InventoryTransactionPacketPayload> payload;
+    StandaloneRotationWarmup warmup{};
+};
+std::mutex standaloneMutex;
+std::optional<StandalonePending> standalonePending;
+std::atomic<std::uint64_t> standaloneEpoch{1};
+std::atomic_bool standaloneInFlight{};
+std::atomic_bool standaloneHookReady{};
+
+void cancelStandalone() noexcept {
+    standaloneEpoch.fetch_add(1,std::memory_order_acq_rel);
+    std::lock_guard lock(standaloneMutex);
+    standalonePending.reset();
+}
+bool standaloneBusy() noexcept {
+    std::lock_guard lock(standaloneMutex);
+    if(standalonePending && GetTickCount64()>=standalonePending->expires)standalonePending.reset();
+    return standalonePending.has_value()||standaloneInFlight.load(std::memory_order_acquire);
+}
+bool standaloneLive(StandalonePending const& p,IClientInstance& client) {
+    auto const& r=p.request;
+    auto const holoState=lholoPlacementState();
+    // Accurate placement owns its delivery even when LHolo is loaded and idle:
+    // LHolo only blocks when it already has an operation in flight. Flexible
+    // R/G/H keeps the established LHolo ownership route.
+    bool const holoBlocks=holoState!=LholoPlacementState::Absent
+        && !(p.accurate&&(holoState==LholoPlacementState::Idle
+            ||holoState==LholoPlacementState::AbiUnavailable));
+    if(GetTickCount64()>=p.expires||p.epoch!=standaloneEpoch.load(std::memory_order_acquire)
+        ||r.worldGeneration!=worldGeneration.load(std::memory_order_acquire)
+        ||client.getLocalPlayer()!=p.player||!client.isInGameInputEnabled()||!useAllowed()
+        ||holoBlocks
+        ||handRestockPlacementBusy()||inventory::requestPathBusy())return false;
+    auto current=settings();
+    if(!current)return false;
+    auto const modes=current->on(Feature::FlexibleBlockPlacement)?heldModes(*current):0u;
+    auto const actions=heldAccurateActions(*current);
+    // Completion is intentionally independent of the modifier still being
+    // held: a short tap of I/O must not lose the queued placement. The world,
+    // player, slot, stack and target checks below still cancel stale work.
+    (void)modes; (void)actions;
+    auto& player=*p.player;
+    if(player.getSelectedItemSlot()!=r.selectedSlot||static_cast<int>(player.getDimensionId())!=r.dimension)return false;
+    auto const& item=player.getInventory().getItem(r.selectedSlot);
+    if(!blockItem(item)||item.getId()!=r.itemId||item.getIdAux()!=r.itemAux
+        ||static_cast<unsigned>(item.mCount)!=r.itemCount
+        ||!(item.mNetIdVariant.get()==p.item.mNetIdVariant.get()))return false;
+    auto& region=player.getDimensionBlockSource();
+    auto const& dest=region.getBlock(blockPosOf(p.destination));
+    if(!dest.isAir())return false;
+    auto const support=BlockPos{r.supportX,r.supportY,r.supportZ};
+    auto const& target=region.getBlock(support);
+    auto const air=bool(r.flags&lholo_abi::RequestAirTarget);
+    auto const expected=checkedFlexibleOffset(cellOf(support),flexibleNormal(static_cast<FlexibleFace>(r.face)));
+    if(!air&&(!expected||*expected!=p.destination))return false;
+    auto const pickRange=player.getPickRange();
+    if(!std::isfinite(r.maxPickRange)||!std::isfinite(pickRange)
+        ||r.maxPickRange<=0.f||r.maxPickRange>pickRange+0.001f)return false;
+    if(target.mNetworkId!=r.targetBlockId
+        ||(air?(!target.isAir()||cellOf(support)!=p.destination||!supportlessBlockAllowed(item))
+               :(target.isAir()||target.getBlockType().isInteractiveBlock())))return false;
+    return withinReach(player,{float(r.supportX)+r.relativeHitX,float(r.supportY)+r.relativeHitY,float(r.supportZ)+r.relativeHitZ});
+}
+bool queueStandalonePlacement(ItemStack const& item,FlexiblePlacementPlan const& plan,
+    lholo_abi::FlexiblePlacementRequestV2 const& r,LocalPlayer const& local,bool accurate) {
+    if(!standaloneHookReady.load(std::memory_order_acquire)||standaloneBusy()
+        ||r.face>=6||r.selectedSlot<0||r.selectedSlot>=9
+        ||!validFlexibleCell({r.supportX,r.supportY,r.supportZ})||!validFlexibleCell(plan.destination)
+        ||!std::isfinite(r.pitch)||std::fabs(r.pitch)>90.f||!std::isfinite(r.yaw))return false;
+    auto client=ll::service::getClientInstance();
+    auto* player=client?client->getLocalPlayer():nullptr;
+    auto current=settings();
+    if(!player||player!=&local||!current)return false;
+    auto tx=ComplexInventoryTransaction::fromType(
+        ComplexInventoryTransaction::Type::ItemUseTransaction,InventoryTransaction{});
+    if(!tx)return false;
+    auto& transaction=static_cast<ItemUseInventoryTransaction&>(*tx);
+    transaction.mType=ComplexInventoryTransaction::Type::ItemUseTransaction;
+    transaction.mActionType=ItemUseInventoryTransaction::ActionType::Place;
+    transaction.mTriggerType=ItemUseInventoryTransaction::TriggerType::PlayerInput;
+    transaction.mPos=BlockPos{r.supportX,r.supportY,r.supportZ};
+    transaction.mFace=static_cast<uchar>(r.face);
+    transaction.mSlot=r.selectedSlot;
+    transaction.mHand=HandSlot::Mainhand;
+    transaction.mFromPos=player->getPosition();
+    transaction.mClickPos=Vec3{r.relativeHitX,r.relativeHitY,r.relativeHitZ};
+    transaction.mClientPredictedResult=ItemUseInventoryTransaction::PredictedResult::Success;
+    transaction.mClientCooldownState=ItemUseInventoryTransaction::ClientCooldownState::Off;
+    transaction.mTargetBlockId=r.targetBlockId;
+    transaction.setSelectedItem(item);
+    transaction.mItem.get().mIncludeNetIds=true;
+    StandalonePending p{player,std::this_thread::get_id(),standaloneEpoch.load(std::memory_order_acquire),
+        GetTickCount64()+500,r,plan.destination,item,
+        current->on(Feature::FlexibleBlockPlacement)?heldModes(*current):0u,heldAccurateActions(*current),
+        accurate,
+        std::make_unique<InventoryTransactionPacketPayload>(std::move(tx),true)};
+    if(!standaloneLive(p,*client))return false;
+    std::lock_guard lock(standaloneMutex);
+    if(standalonePending||standaloneInFlight.load(std::memory_order_acquire)
+        ||p.epoch!=standaloneEpoch.load(std::memory_order_acquire))return false;
+    standalonePending.emplace(std::move(p));
+    return true;
+}
+struct ScopedStandaloneRotation {
+    PlayerAuthInputPacket& input;
+    Vec2 rot,interact,move,analog,raw;
+    Vec3 camera;
+    float head;
+    ScopedStandaloneRotation(PlayerAuthInputPacket& p,float pitch,float yaw)
+        :input(p),rot(p.mRot.get()),interact(p.mInteractRotation.get()),move(p.mMove.get()),
+        analog(p.mAnalogMoveVector.get()),raw(p.mRawMoveVector.get()),
+        camera(p.mCameraOrientation.get()),head(p.mYHeadRot) {
+        auto remap=[&](Vec2 v){auto r=preserveStandaloneWorldMove(v.x,v.y,rot.y,yaw);return Vec2{r.x,r.y};};
+        p.mMove.get()=remap(move);p.mAnalogMoveVector.get()=remap(analog);p.mRawMoveVector.get()=remap(raw);
+        p.mRot.get()={pitch,yaw};p.mInteractRotation.get()={pitch,yaw};p.mYHeadRot=yaw;
+        float pr=pitch*0.01745329251994329577f,yr=yaw*0.01745329251994329577f;
+        p.mCameraOrientation.get()={-std::sin(yr)*std::cos(pr),-std::sin(pr),std::cos(yr)*std::cos(pr)};
+    }
+    ~ScopedStandaloneRotation() noexcept {
+        input.mRot.get()=rot;input.mInteractRotation.get()=interact;input.mYHeadRot=head;
+        input.mCameraOrientation.get()=camera;input.mMove.get()=move;
+        input.mAnalogMoveVector.get()=analog;input.mRawMoveVector.get()=raw;
+    }
+    ScopedStandaloneRotation(ScopedStandaloneRotation const&)=delete;
+};
+struct ScopedStandaloneUse {
+    PlayerAuthInputPacket& input;
+    decltype(std::declval<PlayerAuthInputPacket&>().mInputData.get()) flagsRef;
+    // get() is a reference; copy the flags explicitly.
+    std::remove_cvref_t<decltype(flagsRef)> flags;
+    Vec2 interact;
+    explicit ScopedStandaloneUse(PlayerAuthInputPacket& p):input(p),flagsRef(p.mInputData.get()),flags(flagsRef),interact(p.mInteractRotation.get()){}
+    ~ScopedStandaloneUse() noexcept {input.mItemUseTransaction.reset();flagsRef=flags;input.mInteractRotation.get()=interact;}
+};
+LL_TYPE_INSTANCE_HOOK(StandalonePlacementAuthInput,ll::memory::HookPriority::Normal,
+    LoopbackPacketSender,&LoopbackPacketSender::$sendToServer,void,Packet& packet) {
+    NativeHookLifetime::Lease lease(nativeHookLifetime());
+    if(!lease.admitted()||!standaloneHookReady.load(std::memory_order_acquire)
+        ||packet.getId()!=MinecraftPacketIds::PlayerAuthInputPacket||!standaloneBusy()){origin(packet);return;}
+    auto client=ll::service::getClientInstance();
+    if(!client||&client->getPacketSender()!=static_cast<PacketSender*>(this)){origin(packet);return;}
+    auto& input=static_cast<PlayerAuthInputPacket&>(packet);
+    using Input=PlayerAuthInputPacketPayload::InputData;
+    bool const nativeBusy=input.mItemUseTransaction.get()||input.mItemStackRequest.get()
+        ||input.mInputData.get().contains(Input::PerformItemInteraction)
+        ||input.mInputData.get().contains(Input::PerformItemStackRequest)
+        ||input.mInputData.get().contains(Input::PerformBlockActions);
+    std::optional<StandalonePending> p;
+    {
+        std::lock_guard lock(standaloneMutex);
+        if(standalonePending&&GetTickCount64()>=standalonePending->expires)standalonePending.reset();
+        if(standalonePending&&nativeBusy)standalonePending->warmup.reset();
+        if(!nativeBusy&&standalonePending&&standalonePending->thread==std::this_thread::get_id()){
+            p=std::move(standalonePending);standalonePending.reset();
+            standaloneInFlight.store(true,std::memory_order_release);
+        }
+    }
+    if(!p){origin(packet);return;}
+    struct FlightGuard{~FlightGuard(){standaloneInFlight.store(false,std::memory_order_release);}} flight;
+    bool valid=false;
+    try{valid=standaloneLive(*p,*client);}catch(...){}
+    if(!valid){origin(packet);return;}
+    auto const& r=p->request;
+    auto const sync=bool(r.flags&lholo_abi::RequestRotationSync);
+    auto tick=static_cast<std::uint64_t>(input.mClientTick.get().mValue);
+    if(sync&&!p->warmup.fresh(tick)){
+        {std::lock_guard lock(standaloneMutex);
+        if(!standalonePending&&p->epoch==standaloneEpoch.load(std::memory_order_acquire))standalonePending=std::move(p);}
+        origin(packet);return;
+    }
+    std::optional<ScopedStandaloneRotation> rotation;
+    if(sync)rotation.emplace(input,r.pitch,r.yaw);
+    if(sync&&!p->warmup.ready(tick)){
+        // Restore fields on exit, even if forwarding throws. Never retry
+        // a forwarding call whose outcome is ambiguous.
+        origin(packet);
+        p->warmup.forwardedPrime(tick);
+        std::lock_guard lock(standaloneMutex);
+        if(!standalonePending&&GetTickCount64()<p->expires
+            &&p->epoch==standaloneEpoch.load(std::memory_order_acquire))standalonePending=std::move(p);
+        return;
+    }
+    auto& payload=*p->payload;
+    auto const* tx=std::get_if<ItemUseInventoryTransaction>(&payload.mVariantTransaction.get());
+    if(!tx){rotation.reset();origin(packet);return;}
+    std::unique_ptr<PackedItemUseLegacyInventoryTransaction> packed;
+    try{
+        packed=std::make_unique<PackedItemUseLegacyInventoryTransaction>(
+            PackedItemUseLegacyInventoryTransaction{payload.mLegacyRequestId.get(),payload.mLegacySetItemSlots.get(),*tx});
+    }catch(...){rotation.reset();origin(packet);return;}
+    if(p->epoch!=standaloneEpoch.load(std::memory_order_acquire)){
+        rotation.reset();origin(packet);return;
+    }
+    ScopedStandaloneUse restore(input);
+    input.mItemUseTransaction=std::move(packed);
+    input.mInteractRotation.get()={r.pitch,r.yaw};
+    input.mInputData.get().insert(Input::PerformItemInteraction);
+    origin(packet);
+    logGuiInfo("FLEX_STANDALONE forwarded one native input (server acceptance unverified)");
+}
+
 bool queueLholoPlacement(
     ItemStack const& item, FlexiblePlacementPlan const& plan, FlexibleUV uv,
     Block const& support, bool airTarget, LocalPlayer const& player, unsigned modes, bool accurateDispatch=false) {
     LholoModuleLease lease;
     auto const queue = lholoQueueFn(lease.module);
-    if (!queue) return false;
+    // Accurate placement never uses the LHolo queue, so an LHolo build without
+    // the v2 ABI must not disable Praxis's own delivery.
+    if (lease.module && !queue && !accurateDispatch) return false;
     auto const relative = flexibleRelativeHit(plan.placementFace, uv);
     lholo_abi::FlexiblePlacementRequestV2 request{};
     request.version = lholo_abi::kVersion2;
@@ -327,8 +559,20 @@ bool queueLholoPlacement(
     request.pitch = hasFlexibleMode(modes, FlexibleRotation)
         ? plan.desiredPitch : player.getRotation().x;
     request.yaw = hasFlexibleMode(modes, FlexibleRotation) ? plan.desiredYaw : player.getRotation().y;
+    // If the requested look already matches the live player view, no rotation
+    // priming packet is needed. This avoids the one-tick delivery delay for the
+    // common case where the user is already facing the requested orientation.
+    if (request.flags & lholo_abi::RequestRotationSync) {
+        auto const& live = player.getRotation();
+        float const yawDelta = std::fabs(std::remainder(request.yaw - live.y, 360.0f));
+        float const pitchDelta = std::fabs(request.pitch - live.x);
+        if (yawDelta <= 1.0f && pitchDelta <= 1.0f)
+            request.flags &= ~lholo_abi::RequestRotationSync;
+    }
     request.maxPickRange = player.getPickRange();
-    auto const queued = queue(request);
+    bool const standalone=!lease.module||accurateDispatch;
+    auto const queued = standalone ? (queueStandalonePlacement(item,plan,request,player,accurateDispatch)
+        ? lholo_abi::QueueAccepted : lholo_abi::QueueRejected) : queue(request);
     auto const accepted = queued == lholo_abi::QueueAccepted;
     auto const message = std::format(
         "FLEX_LOCAL queue={} sector={} modes={} face={} target=({},{},{}) originalYaw={:.2f} requestedYaw={:.2f} pitch={:.2f}",
@@ -337,7 +581,7 @@ bool queueLholoPlacement(
         player.getRotation().y,request.yaw,request.pitch);
     logGuiInfo(message.c_str());
     if (accepted) {
-        flexibleExternalPending.store(true, std::memory_order_release);
+        if(!standalone) flexibleExternalPending.store(true, std::memory_order_release);
         std::lock_guard lock(placementMutex);
         flexibleClickFence.accepted(plan.destination, reinterpret_cast<std::uintptr_t>(&player),
             worldGeneration.load(std::memory_order_acquire), GetTickCount64());
@@ -361,10 +605,26 @@ void cancelLholoExternal() noexcept {
 // vector. Sending a plausible yaw/pitch is not enough for vertical pistons:
 // vanilla getPlacementBlock also considers position and the clicked face.
 std::optional<FlexibleFace> nativePlacementFacing(Block const& block) {
+    // Prefer the typed SDK states. The serialization-id walk below is only a
+    // fallback for blocks whose state is carried under an alternate key.
+    if (auto facing=block.getState<uchar>(BuiltInBlockStates::FacingDirection())) {
+        if (*facing<6) return static_cast<FlexibleFace>(*facing);
+    }
+    if (auto direction=block.getState<Direction::Type>(BuiltInBlockStates::CardinalDirection())) {
+        switch (*direction) {
+        case Direction::Type::North: return FlexibleFace::North;
+        case Direction::Type::South: return FlexibleFace::South;
+        case Direction::Type::West: return FlexibleFace::West;
+        case Direction::Type::East: return FlexibleFace::East;
+        default: break;
+        }
+    }
     for (auto const& [rootKey, rootValue] : block.mSerializationId.get()) {
         if (rootKey != "states" || !rootValue.hold<::CompoundTag>()) continue;
         for (auto const& [key, tag] : rootValue.get<::CompoundTag>()) {
-            if (key != "facing_direction" && key != "minecraft:facing_direction") continue;
+            if (key != "facing_direction" && key != "minecraft:facing_direction"
+                && key != "cardinal_direction" && key != "minecraft:cardinal_direction"
+                && key != "direction" && key != "minecraft:direction") continue;
             int dir=-1;
             if (tag.getId() == ::Tag::Type::Byte) dir=static_cast<int>(tag.get<::ByteTag>().data);
             else if (tag.getId() == ::Tag::Type::Int) dir=tag.get<::IntTag>().data;
@@ -401,27 +661,29 @@ std::optional<AccurateRotation> validateAccurateNativeFacing(
         return Vec3{v.x,v.y,v.z};
     }();
     auto& playerRotation=const_cast<Vec2&>(player.getRotation());
-    auto const originalYaw=playerRotation.y;
-    // 18 bounded, unmodified native predictor calls. Do not guess rotation
-    // from a Java-only Carpet hit encoding, and never change the real camera.
-    constexpr std::array<float,4> cardinal{0.F,90.F,180.F,-90.F};
-    std::array<std::pair<float,float>,18> choices{};
-    std::size_t count{};
-    choices[count++]={desired.pitch,desired.yaw};
-    for (auto pitch:{-80.F,80.F,-89.5F,89.5F,0.F})
-        choices[count++]={pitch,originalYaw};
-    for (auto yaw:cardinal) choices[count++]={0.F,yaw};
-    for (auto yaw:cardinal) choices[count++]={-80.F,yaw};
-    for (auto yaw:cardinal) choices[count++]={80.F,yaw};
-    for(std::size_t i=0;i<count;++i) {
-        auto const [pitch,yaw]=choices[i];
+    // Validate the policy's chosen view. A small local search covers engine
+    // rounding at the poles; unlike the old 18-candidate table it never tries
+    // a look direction opposite to the requested block facing (which made
+    // several blocks fall through as "unverified" and dropped the click).
+    constexpr std::array<float,5> pitchOffsets{0.F,-1.5F,1.5F,-5.F,5.F};
+    constexpr std::array<float,5> yawOffsets{0.F,-2.F,2.F,-5.F,5.F};
+    bool first{true};
+    for (float pitchOffset:pitchOffsets) for (float yawOffset:yawOffsets) {
+        auto const pitch=std::clamp(desired.pitch+pitchOffset,-89.5F,89.5F);
+        auto const yaw=std::remainder(desired.yaw+yawOffset,360.F);
         ScopedAccuratePredictionRotation scoped(playerRotation,pitch,yaw);
         auto const& predicted=item.mBlock->getBlockType().getPlacementBlock(
             player,blockPosOf(plan.destination),
             static_cast<uchar>(plan.originalFace),click,item.getIdAux());
         auto const facing=nativePlacementFacing(predicted);
-        if (i==0) firstPredicted=facing;
-        if (facing && *facing==desired.targetFace) {
+        if (first) {firstPredicted=facing;first=false;}
+        if (!facing) {
+            // This block does not expose a directional state through the typed
+            // SDK or serialization id. The policy orientation is still the best
+            // supported evidence; do not drop the user's input.
+            return desired;
+        }
+        if (*facing==desired.targetFace) {
             desired.pitch=pitch;
             desired.yaw=yaw;
             return desired;
@@ -484,9 +746,15 @@ FlexibleTransformDecision tryFlexibleTransform(
     if (!modes) return {};
     transforming = true;
     auto const lholoState = lholoPlacementState();
-    if (lholoState == LholoPlacementState::Owned
-        || lholoState == LholoPlacementState::ExternalPending) {
-        admissionNotice(FlexibleAdmissionReason::CompetingPlacement);
+    bool const lholoOwned = lholoState == LholoPlacementState::Owned
+        || lholoState == LholoPlacementState::ExternalPending;
+    auto const route = accurateDeliveryRoute(accurate, lholoState != LholoPlacementState::Absent,
+        lholoState == LholoPlacementState::Idle, lholoOwned,
+        lholoState == LholoPlacementState::AbiUnavailable);
+    if (route == AccurateDeliveryRoute::Blocked) {
+        admissionNotice(lholoOwned ? FlexibleAdmissionReason::CompetingPlacement
+                                   : FlexibleAdmissionReason::PlacementAbiUnavailable);
+        if (lholoState == LholoPlacementState::AbiUnavailable && !accurate) lholoAbiNotice();
         static std::atomic<ULONGLONG> lastOwnerTrace{};
         auto const now = GetTickCount64();
         if (now - lastOwnerTrace.load(std::memory_order_relaxed) > 1000) {
@@ -495,12 +763,6 @@ FlexibleTransformDecision tryFlexibleTransform(
                 ? "FLEX_LOCAL blocked=own-pending-request"
                 : "FLEX_LOCAL blocked=lholo-mode-or-other-owner");
         }
-        return FlexibleTransformDecision::Blocked;
-    }
-    if (lholoState == LholoPlacementState::AbiUnavailable
-        || lholoState == LholoPlacementState::Absent) {
-        lholoAbiNotice();
-        admissionNotice(FlexibleAdmissionReason::PlacementAbiUnavailable);
         return FlexibleTransformDecision::Blocked;
     }
     // On 26.60 a native use-on callback may carry first=false on the
@@ -521,7 +783,8 @@ FlexibleTransformDecision tryFlexibleTransform(
     if (!hitValid || handRestockPlacementBusy() || inventory::requestPathBusy()
         || face >= 6) {
         admissionNotice(FlexibleAdmissionReason::InvalidPlan);
-        return FlexibleTransformDecision::Blocked;
+        transforming=false;
+        return FlexibleTransformDecision::NotApplicable;
     }
     auto const typedFace = static_cast<FlexibleFace>(face);
     auto const rawUv = relativeHitUV(hit, typedFace);
@@ -529,7 +792,8 @@ FlexibleTransformDecision tryFlexibleTransform(
         horizontalFacingFromYaw(player.getRotation().y));
     if (!rawUv || !selectionUv) {
         admissionNotice(FlexibleAdmissionReason::InvalidPlan);
-        return FlexibleTransformDecision::Blocked;
+        transforming=false;
+        return FlexibleTransformDecision::NotApplicable;
     }
     auto plan = planFlexiblePlacementForItem(cellOf(pos), typedFace, *selectionUv,
         accurate ? 0u : modes, horizontalFacingFromYaw(player.getRotation().y),
@@ -553,14 +817,18 @@ FlexibleTransformDecision tryFlexibleTransform(
                 player,item,plan,*rawUv,rotation,firstPredicted);
             if (!native) {
                 logGuiInfo(std::format(
-                    "ACCURATE_NATIVE blocked=vanilla-prediction-mismatch block={} clickedFace={} requestedFacing={} firstFacing={} initialYaw={:.2f} initialPitch={:.2f}",
+                    "ACCURATE_NATIVE fallback=vanilla block={} clickedFace={} requestedFacing={} firstFacing={} initialYaw={:.2f} initialPitch={:.2f}",
                     item.getTypeName(),static_cast<unsigned>(typedFace),
                     static_cast<unsigned>(rotation.targetFace),
                     firstPredicted ? static_cast<int>(*firstPredicted) : -1,
                     rotation.yaw,rotation.pitch).c_str());
-                // The server would choose another orientation. Do not send a
-                // known-wrong transaction or silently fall through to vanilla.
-                return FlexibleTransformDecision::Blocked;
+                // The native predictor chose another orientation. Do not send a
+                // known-wrong transaction; return the click to the ordinary
+                // vanilla path instead of suppressing it. The durable accuracy
+                // limitation is reported in the GUI/log rather than silently
+                // dropping the user's placement.
+                transforming=false;
+                return FlexibleTransformDecision::NotApplicable;
             }
             verified=*native;
             logGuiInfo(std::format(
@@ -575,7 +843,8 @@ FlexibleTransformDecision tryFlexibleTransform(
     }
     if (!plan.valid) {
         admissionNotice(FlexibleAdmissionReason::InvalidPlan);
-        return FlexibleTransformDecision::Blocked;
+        transforming=false;
+        return FlexibleTransformDecision::NotApplicable;
     }
     auto& region = player.getDimensionBlockSource();
     if (!accurate) plan = resolveFlexiblePositionSupport(plan, [&](FlexibleCell cell) {
@@ -593,12 +862,20 @@ FlexibleTransformDecision tryFlexibleTransform(
     auto const reason = admitFlexiblePlacement(plan, admission);
     if (reason != FlexibleAdmissionReason::Accepted) {
         admissionNotice(reason);
-        return FlexibleTransformDecision::Blocked;
+        if (reason == FlexibleAdmissionReason::CompetingPlacement
+            || reason == FlexibleAdmissionReason::RepeatSuppressed)
+            return FlexibleTransformDecision::Blocked;
+        // Occupied/out-of-reach/support errors are also vanilla failures. Let
+        // the ordinary path decide and report its own result rather than
+        // suppressing the input with no placement.
+        transforming=false;
+        return FlexibleTransformDecision::NotApplicable;
     }
     if (!queueLholoPlacement(item, plan, *rawUv, supportBlock, supportBlock.isAir(), player,
             modes, accurate)) {
         admissionNotice(FlexibleAdmissionReason::NativeUnsupported);
-        return FlexibleTransformDecision::Blocked;
+        transforming=false;
+        return FlexibleTransformDecision::NotApplicable;
     }
     lholoNoticeShown.store(false, std::memory_order_relaxed);
     return FlexibleTransformDecision::Handled;
@@ -886,6 +1163,11 @@ void tickFlexiblePlacement(LocalPlayer& player) noexcept {
         if (!allowed || !modes || lholoState == LholoPlacementState::Owned
             || lholoState == LholoPlacementState::AbiUnavailable
             || lholoState == LholoPlacementState::Absent) cancelLholoExternal();
+        if(!allowed||(!enabled&&!current->on(Feature::AccurateBlockPlacement))
+            ||(lholoState!=LholoPlacementState::Absent
+            && !(current->on(Feature::AccurateBlockPlacement)
+                &&(lholoState==LholoPlacementState::Idle
+                ||lholoState==LholoPlacementState::AbiUnavailable))))cancelStandalone();
         std::lock_guard lock(placementMutex);
         flexibleClickFence.observe(keyDown(VK_RBUTTON),
             worldGeneration.load(std::memory_order_acquire), GetTickCount64());
@@ -915,11 +1197,12 @@ void tickFlexiblePlacement(LocalPlayer& player) noexcept {
             destinationBlock.isAir(), supportPresent,
             withinReach(player, Vec3{geometry.worldHit.x, geometry.worldHit.y, geometry.worldHit.z}),
             blockItem(selected), false,
-            lholoState != LholoPlacementState::Idle
+            lholoState != LholoPlacementState::Idle && lholoState != LholoPlacementState::Absent
         };
         auto reason = admitFlexiblePlacement(*plan, admission);
         if (reason == FlexibleAdmissionReason::Accepted
             && lholoState != LholoPlacementState::Idle
+            && lholoState != LholoPlacementState::Absent
             && lholoState != LholoPlacementState::ExternalPending)
             reason = lholoState == LholoPlacementState::Owned
                 ? FlexibleAdmissionReason::CompetingPlacement
@@ -936,6 +1219,7 @@ void tickFlexiblePlacement(LocalPlayer& player) noexcept {
 }
 
 void resetFlexiblePlacement() noexcept {
+    cancelStandalone();
     cancelLholoExternal();
     std::lock_guard lock(placementMutex);
     placementLatch.clear();
@@ -947,7 +1231,7 @@ bool lholoPlacementOperationBusy() noexcept {
     // FastBlockPlacement must not disturb a pending/owned LHolo EasyPlace
     // transaction. Ignore Idle and Absent so ordinary native placement works.
     auto state=lholoPlacementState();
-    return state==LholoPlacementState::Owned
+    return standaloneBusy() || state==LholoPlacementState::Owned
         || state==LholoPlacementState::ExternalPending
         || state==LholoPlacementState::AbiUnavailable;
 }
@@ -994,6 +1278,10 @@ bool installFlexiblePlacement() {
         FlexibleStartBuild::unhook();
         return false;
     }
+    if (StandalonePlacementAuthInput::hook() != 0) {
+        FlexibleUseOn::unhook();FlexibleBuildBlock::unhook();FlexibleStartBuild::unhook();return false;
+    }
+    standaloneHookReady.store(true,std::memory_order_release);
     hookInstalled.store(true, std::memory_order_release);
     availableFeatures.fetch_or(featureRegistryBit(static_cast<unsigned>(Feature::FlexibleBlockPlacement))
         |featureRegistryBit(static_cast<unsigned>(Feature::AccurateBlockPlacement)));
@@ -1005,10 +1293,12 @@ bool removeFlexiblePlacement() noexcept {
     availableFeatures.fetch_and(~(featureRegistryBit(static_cast<unsigned>(Feature::FlexibleBlockPlacement))
         |featureRegistryBit(static_cast<unsigned>(Feature::AccurateBlockPlacement))));
     if (!hookInstalled.exchange(false, std::memory_order_acq_rel)) return true;
+    standaloneHookReady.store(false,std::memory_order_release);
+    bool const standalone = StandalonePlacementAuthInput::unhook() == 0;
     bool const use = FlexibleUseOn::unhook() == 0;
     bool const build = FlexibleBuildBlock::unhook() == 0;
     bool const start = FlexibleStartBuild::unhook() == 0;
-    return use && build && start;
+    return standalone && use && build && start;
 }
 
 } // namespace praxis::companion

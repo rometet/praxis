@@ -1,4 +1,5 @@
 #include "render/RedstoneOverlay.h"
+#include "core/OverlayLabelBasis.h"
 #include "core/Settings.h"
 #include "gui/GuiBridge.h"
 #include "font/CorporateLogoFont.h"
@@ -79,6 +80,7 @@ std::size_t matchedDust{};
 std::size_t stateReadFailures{};
 bool scanSummaryLogged{};
 bool meshSummaryLogged{};
+bool redstoneDepthTest{true};
 
 void resetScan() {
     samples.clear();mesh.reset();cursor=0;anchorValid=false;scanning=true;
@@ -138,15 +140,35 @@ void scan(BlockSource& source,RedstoneOverlayOptions const& options) {
                 if(actor && actor->getType()==BlockActorType::Comparator)
                     power=static_cast<ComparatorBlockActor const*>(actor)->mOutput;
             } else if(isRedstoneRepeater(name)) {
-                power=(name=="powered_repeater"||name=="minecraft:powered_repeater")?15:0;
+                // Newer Bedrock uses minecraft:repeater plus a powered state;
+                // older content names it powered/unpowered_repeater.
+                if(name.find("powered_repeater")!=std::string::npos) power=15;
+                else if(name.find("unpowered_repeater")!=std::string::npos) power=0;
+                else {
+                    static HashedString const poweredName{"powered"};
+                    if(BlockState const* state=type.getBlockState(poweredName)) {
+                        // Content packs expose `powered` as either bool or a
+                        // numeric state; accept both typed representations and
+                        // leave it unknown if neither decodes.
+                        try {
+                            power=block.getState<bool>(*state)?15:0;
+                        } catch (...) {
+                            try {
+                                power=block.getState<uchar>(*state)!=0?15:0;
+                            } catch (...) {
+                                power.reset();
+                            }
+                        }
+                    }
+                }
             } else if(isRedstoneTorch(name)) {
-                power=(name=="redstone_torch"||name=="minecraft:redstone_torch")?15:0;
+                power=(name.find("unlit_redstone_torch")!=std::string::npos)?0:15;
             }
         } catch (...) {
             ++stateReadFailures;
             power.reset();
         }
-        if(!power||!validRedstonePower(*power)){meshDirty|=samples.erase(key)!=0;continue;}
+        if(!power||!displayRedstonePower(*power,options)){meshDirty|=samples.erase(key)!=0;continue;}
         RedstoneSample const sample{x,y,z,*power};
         if(auto it=samples.find(key);it==samples.end()||it->second!=sample){
             samples.insert_or_assign(key,sample);meshDirty=true;
@@ -167,10 +189,19 @@ void scan(BlockSource& source,RedstoneOverlayOptions const& options) {
 
 struct LabelQuad {
     Vec3 a{}, b{}, c{}, d{};
+    std::uint32_t color{0xFFF4FAFFu};
 };
 struct LabelLine {
     Vec3 a{}, b{};
 };
+
+void setQuadColor(Tessellator& tessellator, std::uint32_t color, float opacity = 1.0f) {
+    tessellator.color(static_cast<float>(color & 0xff) / 255.0f,
+        static_cast<float>((color >> 8) & 0xff) / 255.0f,
+        static_cast<float>((color >> 16) & 0xff) / 255.0f,
+        static_cast<float>((color >> 24) & 0xff) / 255.0f
+            * std::clamp(opacity, 0.0f, 1.0f));
+}
 
 Vec3 labelPoint(Vec3 const& origin, Vec3 const& right, Vec3 const& down, float x, float y) {
     return {
@@ -185,22 +216,20 @@ bool appendLegacyLabel(
     std::vector<LabelLine>& lines,
     unsigned level,
     Vec3 const& center,
-    Vec3 const& camera
+    Vec3 const& camera,
+    float glyphHeight,
+    std::uint32_t color
 ) {
     char label[8]{};
     std::snprintf(label, sizeof(label), "%u", level);
-    constexpr float glyphHeight = 0.46f;
     constexpr float glyphGap = 0.012f;
 
-    Vec3 down{camera.x - center.x, 0.0f, camera.z - center.z};
-    float const length = std::sqrt(down.x * down.x + down.z * down.z);
-    if (!std::isfinite(length) || length < 0.001f) {
-        down = Vec3{0.0f, 0.0f, 1.0f};
-    } else {
-        down.x /= length;
-        down.z /= length;
-    }
-    Vec3 const right{down.z, 0.0f, -down.x};
+    // Fixed north-up orientation, lying flat on the block top. The user asked
+    // for fixed axes and no camera-dependent rotation for the overlays.
+    Vec3 const right{1.0f, 0.0f, 0.0f};
+    Vec3 const down{0.0f, 0.0f, 1.0f};
+    (void)camera;
+    glyphHeight = std::clamp(glyphHeight, 0.46f * 0.6f, 0.46f * 2.0f);
 
     std::size_t const count = std::strlen(label);
     if (!count) return false;
@@ -212,16 +241,15 @@ bool appendLegacyLabel(
     }
 
     Vec3 glyphOrigin{
-        center.x - right.x * (totalWidth * 0.5f) - down.x * (glyphHeight * 0.5f),
+        center.x - totalWidth * 0.5f,
         center.y,
-        center.z - right.z * (totalWidth * 0.5f) - down.z * (glyphHeight * 0.5f)
+        center.z - glyphHeight * 0.5f
     };
     for (std::size_t i = 0; i < count; ++i) {
         auto const* glyph = CorporateLogoFont::digitGlyph(label[i]);
         if (!glyph) return false;
-        // Legacy Praxis lifts the black contour slightly above the white
-        // glyph surface. Without this 26.51 depth-tests the two coplanar
-        // primitives against each other and digits look broken/flickery.
+        // The black contour sits just above the white glyph surface so the two
+        // depth-tested primitives do not fight.
         Vec3 const outlineLift{0.0f, 0.0015f, 0.0f};
         for (auto const& edge : glyph->outline) {
             auto a = labelPoint(glyphOrigin, right, down, edge.x0 * glyphHeight, edge.y0 * glyphHeight);
@@ -232,16 +260,15 @@ bool appendLegacyLabel(
         }
         for (auto const& rect : glyph->rects) {
             quads.push_back({
+                labelPoint(glyphOrigin, right, down, rect.x0 * glyphHeight, rect.y0 * glyphHeight),
                 labelPoint(glyphOrigin, right, down, rect.x0 * glyphHeight, rect.y1 * glyphHeight),
                 labelPoint(glyphOrigin, right, down, rect.x1 * glyphHeight, rect.y1 * glyphHeight),
                 labelPoint(glyphOrigin, right, down, rect.x1 * glyphHeight, rect.y0 * glyphHeight),
-                labelPoint(glyphOrigin, right, down, rect.x0 * glyphHeight, rect.y0 * glyphHeight)
+                color
             });
         }
         float const advance = glyph->advance * glyphHeight + glyphGap;
-        glyphOrigin.x += right.x * advance;
-        glyphOrigin.y += right.y * advance;
-        glyphOrigin.z += right.z * advance;
+        glyphOrigin.x += advance;
     }
     return true;
 }
@@ -261,18 +288,35 @@ void renderImmediate(BaseActorRenderContext& context, RedstoneOverlayOptions con
     std::vector<LabelLine> lines;
     quads.reserve(static_cast<std::size_t>(limit) * 64u);
     lines.reserve(static_cast<std::size_t>(limit) * 64u);
+    float const glyphHeight = overlayLabelGlyphHeight(options.labelScale);
 
     int emitted{};
-    for (auto const& [key, sample] : samples) {
+    // Nearest-first, no arbitrary density hash: every displayed value is a
+    // real typed block state, and the closest drawBudget samples win.
+    std::vector<RedstoneSample const*> ordered;
+    ordered.reserve(samples.size());
+    for (auto const& [key, sample] : samples) ordered.push_back(&sample);
+    std::stable_sort(ordered.begin(), ordered.end(), [&](RedstoneSample const* a, RedstoneSample const* b) {
+        auto const d = [&](RedstoneSample const* s) {
+            double const dx = s->x + 0.5 - anchorPosition.x;
+            double const dy = s->y + 0.5 - anchorPosition.y;
+            double const dz = s->z + 0.5 - anchorPosition.z;
+            return dx * dx + dy * dy + dz * dz;
+        };
+        return d(a) < d(b);
+    });
+    for (auto const* samplePtr : ordered) {
         if (emitted++ >= limit) break;
+        auto const& sample = *samplePtr;
         unsigned const level = static_cast<unsigned>(sample.power);
         if (level > 15) continue;
         Vec3 const center{
             static_cast<float>(sample.x) + 0.5f,
-            static_cast<float>(sample.y) + 0.035f,
+            static_cast<float>(sample.y) + options.surfaceOffset,
             static_cast<float>(sample.z) + 0.5f
         };
-        appendLegacyLabel(quads, lines, level, center, camera);
+        appendLegacyLabel(quads, lines, level, center, camera, glyphHeight,
+            redstonePowerColor(static_cast<int>(level), options.thresholdColors));
     }
     if (quads.empty() && lines.empty()) return;
 
@@ -287,7 +331,7 @@ void renderImmediate(BaseActorRenderContext& context, RedstoneOverlayOptions con
             static_cast<int>(lines.size() * 2u),
             false
         );
-        t.color(0.015f, 0.015f, 0.015f, 1.0f);
+        t.color(0.015f, 0.015f, 0.015f, options.labelOpacity);
         for (auto const& line : lines) {
             t.vertex(line.a.x, line.a.y, line.a.z);
             t.vertex(line.b.x, line.b.y, line.b.z);
@@ -307,8 +351,9 @@ void renderImmediate(BaseActorRenderContext& context, RedstoneOverlayOptions con
             static_cast<int>(quads.size() * 4u),
             false
         );
-        t.color(0.96f, 0.96f, 0.96f, 1.0f);
+        t.color(1.0f, 0.98f, 0.94f, options.labelOpacity);
         for (auto const& quad : quads) {
+            if (quad.color) setQuadColor(t, quad.color, options.labelOpacity);
             t.vertex(quad.a.x, quad.a.y, quad.a.z);
             t.vertex(quad.b.x, quad.b.y, quad.b.z);
             t.vertex(quad.c.x, quad.c.y, quad.c.z);
@@ -344,9 +389,11 @@ void renderRedstoneOverlay(BaseActorRenderContext& context,bool alphaLayer) {
     else availableFeatures.fetch_and(~(1u<<static_cast<unsigned>(Feature::RedstoneOverlay)));
     auto current=settings();
     if(!backendReady||!current->on(Feature::RedstoneOverlay)){resetScan();return;}
-    if(!material||!material->mRenderMaterialInfoPtr.get())
+    if(!material||!material->mRenderMaterialInfoPtr.get()
+        ||redstoneDepthTest!=current->redstoneOptions.depthTest)
         material=std::make_unique<mce::MaterialPtr>(mce::RenderMaterialGroup::common(),
-                                                    HashedString{"selection_box"});
+            HashedString{current->redstoneOptions.depthTest ? "selection_box" : "selection_overlay"});
+    redstoneDepthTest=current->redstoneOptions.depthTest;
     if(!material||!material->mRenderMaterialInfoPtr.get()){
         availableFeatures.fetch_and(~(1u<<static_cast<unsigned>(Feature::RedstoneOverlay)));
         resetScan();return;
@@ -376,6 +423,7 @@ void renderRedstoneOverlay(BaseActorRenderContext& context,bool alphaLayer) {
 void clearRedstoneOverlay() noexcept {
     std::lock_guard lock(redstoneMutex);
     resetScan();material.reset();cachedTexture.reset();previousGeneration=0;
+    redstoneDepthTest=true;
     availableFeatures.fetch_and(~(1u<<static_cast<unsigned>(Feature::RedstoneOverlay)));
 }
 } // namespace praxis::companion

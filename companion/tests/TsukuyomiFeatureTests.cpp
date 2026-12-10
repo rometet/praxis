@@ -3,11 +3,11 @@
 #include "core/AngleSnapPolicy.h"
 #include "core/ToggleSneakSprintPolicy.h"
 #include "core/DebugScreenPolicy.h"
-#include "core/ItemScrollerPolicy.h"
 #include "core/PlayerHudPolicy.h"
 #include "core/FoodOutlinePolicy.h"
 #include "core/RuntimePolicy.h"
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace praxis::companion;
@@ -31,10 +31,42 @@ int main() {
         check(std::string_view(featureNames[15]) == "AutoTool", "stable persisted feature name");
 
         AutoToolOptions autoOptions;
+        // Regression: every non-empty stack reports a positive hand-equivalent
+        // destroy speed (1.0), so a speed-only policy treats dirt, torches and
+        // other unrelated items as eligible "tools" and force-selects the first
+        // one. With no suitable tool the decision must be -1, not slot 0.
+        {
+            std::array<MiningCandidate, 9> unrelated{};
+            unrelated[0] = {1.0f, 100, 100, false, false, false};
+            check(chooseMiningTool(unrelated, 4, autoOptions) == -1,
+                "no suitable tool never force-selects an unrelated slot 0");
+            unrelated[8] = {1.0f, 100, 100, false, false, false};
+            for (int current = 0; current < 9; ++current)
+                check(chooseMiningTool(unrelated, current, autoOptions) == -1,
+                    "unrelated items cannot create a switch from any of the nine slots");
+            std::array<MiningCandidate, 9> emptyHand{};
+            check(chooseMiningTool(emptyHand, 4, autoOptions) == -1,
+                "all-empty hotbar leaves the current selection unchanged");
+            check(!miningShouldSelect(-1, 4) && !miningShouldSelect(4, 4)
+                && !miningShouldSelect(9, 4) && miningShouldSelect(0, 4)
+                && miningShouldSelect(8, 0),
+                "only a real in-range slot change is applied");
+            MiningSwitchState untouched;
+            check(untouched.observe({0, 64, 0, 0, 1}, 1000, 250),
+                "no-tool observation is admitted once");
+            int const noChoice = chooseMiningTool(unrelated, 4, autoOptions);
+            if (miningShouldSelect(noChoice, 4)) {
+                untouched.selectedSlot = noChoice;
+                untouched.lastSwitchMs = 1000;
+            }
+            check(untouched.selectedSlot == -1 && untouched.previousSlot == -1
+                && untouched.lastSwitchMs == 0,
+                "a no-op selection records no ownership and no cooldown");
+        }
         std::array<MiningCandidate, 9> tools{};
-        tools[0] = {1.0f, 100, 100, false, false};
-        tools[1] = {8.0f, 80, 100, false, false};
-        tools[2] = {8.0f, 10, 100, true, false};
+        tools[0] = {1.0f, 100, 100, false, true, false};
+        tools[1] = {8.0f, 80, 100, false, true, false};
+        tools[2] = {8.0f, 10, 100, true, true, false};
         check(chooseMiningTool(tools, 0, autoOptions) == 1, "fastest non-protected tool chosen");
         autoOptions.requireImprovement = false;
         check(chooseMiningTool(tools, 1, autoOptions) == 1, "current best tool retained");
@@ -43,6 +75,43 @@ int main() {
         autoOptions.skipLowDurability = true;
         tools[1].protectedItem = true;
         check(chooseMiningTool(tools, 0, autoOptions) == 0, "no eligible better tool keeps current slot");
+        // Legitimate slot 0 stays distinguishable from the no-tool fallback.
+        // Use the default improvement rule for these cases.
+        autoOptions.requireImprovement = true;
+        {
+            std::array<MiningCandidate, 9> validZero{};
+            validZero[0] = {8.0f, 100, 100, false, true, false};
+            validZero[5] = {2.0f, 100, 100, false, true, false};
+            check(chooseMiningTool(validZero, 4, autoOptions) == 0,
+                "a genuine best tool in slot 0 is still selected");
+            std::array<MiningCandidate, 9> validEight{};
+            validEight[8] = {8.0f, 100, 100, false, true, false};
+            check(chooseMiningTool(validEight, 4, autoOptions) == 8,
+                "the ninth hotbar slot is considered like every other slot");
+            std::array<MiningCandidate, 9> equalSpeed{};
+            equalSpeed[0] = {4.0f, 90, 100, false, true, false};
+            equalSpeed[4] = {4.0f, 100, 100, false, true, false};
+            check(chooseMiningTool(equalSpeed, 4, autoOptions) == 4,
+                "an equal-speed current tool is not replaced needlessly");
+            std::array<MiningCandidate, 9> currentUnsuitable{};
+            currentUnsuitable[0] = {2.0f, 100, 100, false, true, false};
+            currentUnsuitable[4] = {1.0f, 100, 100, false, false, false};
+            check(chooseMiningTool(currentUnsuitable, 4, autoOptions) == 0,
+                "a suitable tool replaces an unrelated held item");
+            std::array<MiningCandidate, 9> onlyProtected{};
+            onlyProtected[3] = {8.0f, 1, 100, true, true, false};
+            check(chooseMiningTool(onlyProtected, 4, autoOptions) == -1,
+                "a low-durability correct tool is not force-selected");
+            auto relaxed = autoOptions;
+            relaxed.skipLowDurability = false;
+            check(chooseMiningTool(onlyProtected, 4, relaxed) == 3,
+                "disabling the durability guard permits the correct low-durability tool");
+            std::array<MiningCandidate, 9> invalid{};
+            invalid[0] = {std::numeric_limits<float>::quiet_NaN(), 100, 100, false, true, false};
+            invalid[2] = {std::numeric_limits<float>::infinity(), 100, 100, false, true, false};
+            check(chooseMiningTool(invalid, 4, autoOptions) == -1,
+                "non-finite destroy speeds are never eligible");
+        }
         autoOptions.cooldownMs = 5000;
         check(!validAutoToolOptions(autoOptions), "out-of-range cooldown rejected");
         MiningSwitchState mining;
@@ -50,6 +119,57 @@ int main() {
         check(mining.observe(target, 100, 250), "first target observation is a switch edge");
         check(!mining.observe(target, 200, 250), "same target never turns into repeated switching");
         check(mining.observe({1, 64, 3, 0, 1}, 1000, 250), "new target after cooldown is a new edge");
+        // Round-8 regression: a target change inside the cooldown window must
+        // not be forgotten. The old code returned false and then treated the
+        // same block as "already handled", so the tool was never switched.
+        {
+            MiningSwitchState gated;
+            check(gated.observe({0, 64, 0, 0, 1}, 1000, 250), "initial target admitted");
+            gated.lastSwitchMs = 1000; // simulate a confirmed selection
+            check(gated.observe({0, 64, 1, 0, 1}, 1100, 250) == false,
+                  "target change inside the cooldown is deferred");
+            check(gated.observe({0, 64, 1, 0, 1}, 1300, 250),
+                  "the deferred target is still performed once the cooldown elapses");
+            check(!gated.observe({0, 64, 1, 0, 1}, 1400, 250),
+                  "an admitted target is not re-decided on the next tick");
+            check(gated.lastSwitchMs == 1000,
+                  "observing later targets without a slot change does not advance the cooldown");
+            MiningSwitchState noSwitch;
+            check(noSwitch.observe({0, 64, 0, 0, 1}, 1000, 250),
+                  "a target without a switch is admitted");
+            check(noSwitch.lastSwitchMs == 0
+                && noSwitch.observe({0, 64, 1, 0, 1}, 1010, 250),
+                  "a no-switch target does not delay the next target");
+            gated.lastSwitchMs = 1400; // recorded only after successful selectSlot
+            check(!gated.observe({0, 64, 2, 0, 1}, 1500, 250),
+                  "a real switch throttles a new block");
+            check(gated.observe({0, 64, 2, 0, 1}, 1650, 250),
+                  "deferred block is admitted after a real switch cooldown");
+        }
+        // Round-8 regression: a selection that another callback overwrote must
+        // be retried instead of waiting for a brand-new crosshair hit.
+        {
+            MiningSwitchState retried;
+            check(retried.observe({2, 32, 2, 0, 1}, 1000, 0), "retry case target admitted");
+            retried.retry();
+            check(retried.observe({2, 32, 2, 0, 1}, 1010, 0),
+                  "a failed selection application is retried on the next tick");
+            retried.previousSlot = 1;
+            retried.selectedSlot = 3;
+            retried.generation = 1;
+            retried.release();
+            check(!retried.hasTarget && !retried.pending, "release clears the pending retry");
+            check(retried.selectedSlot == 3 && retried.previousSlot == 1,
+                  "release preserves the owned selection until restore is verified");
+        }
+        check(miningSelectionApplied(3, 3) && !miningSelectionApplied(3, 4)
+            && !miningSelectionApplied(-1, -1) && !miningSelectionApplied(9, 9),
+            "selection is only applied when the inventory reports the requested slot");
+        check(miningSwitchBackAllowed(4, 4, 2, 7, 7)
+            && !miningSwitchBackAllowed(5, 4, 2, 7, 7)
+            && !miningSwitchBackAllowed(4, 4, 2, 6, 7)
+            && !miningSwitchBackAllowed(4, 4, -1, 7, 7),
+            "switch-back restores only an automated selection this feature still owns");
 
         check(effectDurationText(1200) == "1:00", "effect duration uses real ticks");
         check(effectDurationText(-1) == "∞", "infinite effect duration retained");
@@ -78,6 +198,100 @@ int main() {
         check(dx == 5 && dy == 0, "pitch lock only");
         angle.yawStep = 0;
         check(!validAngleSnapOptions(angle), "zero snap step rejected");
+        AngleSnapOptions snap;
+        snap.snapYaw = true;
+        snap.snapPitch = false;
+        snap.yawStep = 15.f;
+        auto snapped = snapLookAngles({12.f, 44.f}, snap);
+        check(std::abs(snapped.yaw - 45.f) < 0.001f && std::abs(snapped.pitch - 12.f) < 0.001f,
+              "yaw-only snap rounds to the nearest increment and leaves pitch alone");
+        snap.snapPitch = true;
+        snap.pitchStep = 10.f;
+        snapped = snapLookAngles({-86.f, 359.6f}, snap);
+        check(std::abs(snapped.pitch + 89.f) < 0.001f && std::abs(snapped.yaw) < 0.001f,
+              "pitch snap clamps at the vanilla limit and normalizes a full yaw turn to zero");
+        snap.yawStep = 0.f;
+        snapped = snapLookAngles({12.f, 44.f}, snap);
+        check(std::abs(snapped.yaw - 44.f) < 0.001f && std::abs(snapped.pitch - 12.f) < 0.001f,
+              "invalid increments never move the view");
+        AngleSnapOptions defaults;
+        check(defaults.snapYaw && defaults.snapPitch && !defaults.lockYaw && !defaults.lockPitch,
+              "new profiles default to step snapping rather than lock-at-enable");
+        check(!defaults.yawTargetSet && !defaults.pitchTargetSet,
+              "explicit fixed targets are opt-in and legacy-safe");
+        AngleSnapOptions fixed;
+        fixed.lockYaw = true; fixed.lockPitch = true;
+        fixed.yawTargetSet = true; fixed.pitchTargetSet = true;
+        fixed.yawTarget = 90.f; fixed.pitchTarget = -30.f;
+        auto targeted = applyAngleTargets({12.f, 44.f}, fixed);
+        check(std::abs(targeted.yaw - 90.f) < 0.001f && std::abs(targeted.pitch + 30.f) < 0.001f,
+              "explicit fixed angles replace the captured-at-enable direction");
+        fixed.snapYaw = true; fixed.snapPitch = false;
+        targeted = applyAngleTargets({12.f, 44.f}, fixed);
+        check(std::abs(snapLookAngles(targeted, fixed).yaw - 90.f) < 0.001f,
+              "fixed angle remains on its grid after snapping");
+        fixed.yawTarget = 359.f;
+        check(std::abs(applyAngleTargets({0.f, -2.f}, fixed).yaw + 1.f) < 0.001f,
+              "fixed yaw chooses the nearest signed representation");
+        fixed.yawTarget = 400.f;
+        check(!validAngleSnapOptions(fixed), "out-of-range fixed yaw rejected");
+        fixed.yawTarget = 90.f; fixed.pitchTarget = 91.f;
+        check(!validAngleSnapOptions(fixed), "out-of-range fixed pitch rejected");
+        fixed.pitchTarget = 89.f;
+        check(validAngleSnapOptions(fixed), "bounded fixed targets accepted");
+        AngleSnapOptions targetOnly;
+        targetOnly.lockYaw = true; targetOnly.yawTargetSet = true; targetOnly.yawTarget = 45.f;
+        check(angleSnapUsesExplicitTarget(targetOnly), "explicit target mode is queryable for UI status");
+        check(!angleSnapUsesExplicitTarget(AngleSnapOptions{}), "default snap mode is not a fixed target");
+        check(angleSnapActive(AngleSnapOptions{}), "default step snapping is an active mode");
+        targetOnly.snapYaw = targetOnly.snapPitch = false;
+        check(angleSnapActive(targetOnly) && angleSnapUsesExplicitTarget(targetOnly),
+              "a lock with an explicit target is active without any snap");
+
+        // Round-4 rotation regression: the accumulator must keep unsnapped
+        // mouse movement so several small deltas can cross one bin instead of
+        // being rounded back to the same angle every tick.
+        {
+            AngleSnapOptions step;
+            step.snapYaw = step.snapPitch = true;
+            step.yawStep = 15.f; step.pitchStep = 15.f;
+            AngleSnapRuntimeState state;
+            auto first = angleSnapAdvance(state, {0.f, 0.f}, step);
+            check(std::abs(first.yaw) < 0.001f && std::abs(first.pitch) < 0.001f,
+                  "snap starts on the current grid intersection");
+            auto atTwo = angleSnapAdvance(state, {2.f, 2.f}, step);
+            check(std::abs(atTwo.yaw) < 0.001f && std::abs(atTwo.pitch) < 0.001f,
+                  "a 2-degree movement stays in the current bin without losing the accumulator");
+            auto atFour = angleSnapAdvance(state, {4.f, 4.f}, step);
+            check(std::abs(atFour.yaw) < 0.001f && std::abs(atFour.pitch) < 0.001f,
+                  "cumulative 4 degrees is still inside the first bin");
+            auto atEight = angleSnapAdvance(state, {8.f, 8.f}, step);
+            check(std::abs(atEight.yaw - 15.f) < 0.001f && std::abs(atEight.pitch - 15.f) < 0.001f,
+                  "cumulative movement crosses the 7.5-degree threshold into the next bin");
+            AngleSnapOptions fixedYaw;
+            fixedYaw.lockYaw = true; fixedYaw.yawTargetSet = true; fixedYaw.yawTarget = 66.5f;
+            fixedYaw.snapYaw = true; fixedYaw.yawStep = 15.f;
+            AngleSnapRuntimeState fixedState;
+            auto applied = angleSnapAdvance(fixedState, {0.f, 0.f}, fixedYaw);
+            check(std::abs(applied.yaw - 60.f) < 0.001f,
+                  "explicit 66.5-degree target is applied and snapped to its 15-degree bin");
+            auto reApplied = angleSnapAdvance(fixedState, {0.f, applied.yaw}, fixedYaw);
+            check(std::abs(reApplied.yaw - 60.f) < 0.001f,
+                  "fixed target remains stable across frames");
+            AngleSnapOptions wrapping;
+            wrapping.snapYaw = true; wrapping.yawStep = 15.f;
+            AngleSnapRuntimeState wrapState;
+            auto near = angleSnapAdvance(wrapState, {0.f, 179.f}, wrapping);
+            auto crossed = angleSnapAdvance(wrapState, {0.f, -179.f}, wrapping);
+            check(std::abs(shortestAngleDelta(crossed.yaw, near.yaw)) <= 30.f,
+                  "snapping across the 180-degree seam chooses the nearest representation");
+            AngleSnapRuntimeState resetState;
+            (void)angleSnapAdvance(resetState, {10.f, 20.f}, step);
+            resetState.reset();
+            auto restarted = angleSnapAdvance(resetState, {-45.f, 120.f}, step);
+            check(std::abs(restarted.yaw - 120.f) < 0.001f && std::abs(restarted.pitch + 45.f) < 0.001f,
+                  "re-enable resets the accumulator to the current view instead of an old target");
+        }
 
         ToggleSneakSprintOptions toggle;
         check(validToggleSneakSprintOptions(toggle), "default toggle keys valid");
@@ -176,40 +390,11 @@ int main() {
         for(auto const& line:columns.right)if(line.starts_with("Server tick:"))hiddenServerRows=false;
         check(hiddenServerRows,"F3 server section can be disabled");
 
-        RecipeFavorite recipe;
-        recipe.name = "Torch";
-        recipe.result = "minecraft:torch";
-        recipe.grid[0] = "minecraft:coal";
-        recipe.grid[4] = "minecraft:stick";
-        std::array<std::string, 36> playerItems{};
-        std::array<int, 36> playerCounts{};
-        std::array<std::string, recipeGridSize> gridItems{};
-        std::array<bool, recipeGridSize> gridLocked{};
-        playerItems[9] = "minecraft:coal"; playerCounts[9] = 4;
-        playerItems[10] = "minecraft:stick"; playerCounts[10] = 8;
-        auto moves = planRecipeApply(recipe, playerItems, playerCounts, gridItems, gridLocked, 18);
-        check(moves.size() == 2 && moves[0].gridSlot == 0 && moves[1].gridSlot == 4,
-            "recipe plan maps matching inventory items into grid slots");
-        gridItems[0] = "minecraft:dirt";
-        check(planRecipeApply(recipe, playerItems, playerCounts, gridItems, gridLocked, 18).empty(),
-            "conflicting occupied grid slot fails closed");
-        gridItems[0].clear();
-        gridLocked[4] = true;
-        check(planRecipeApply(recipe, playerItems, playerCounts, gridItems, gridLocked, 18).empty(),
-            "locked grid slot fails closed");
-        playerCounts[9] = 0;
-        gridLocked[4] = false;
-        check(planRecipeApply(recipe, playerItems, playerCounts, gridItems, gridLocked, 18).empty(),
-            "missing ingredient fails the whole plan");
-        ConfirmationState confirmation;
-        check(!confirmation.press(1000) && confirmation.armed, "first apply press arms confirmation");
-        check(confirmation.press(2000), "second apply press within window executes");
-        check(!confirmation.press(10000) && confirmation.armed, "expired confirmation needs a new first press");
-
         RuntimeConfig config;
         check(validRuntimeConfig(config), "default config with new options valid");
         config.autoTool = true; config.effectTimer = true; config.angleSnap = true;
         config.toggleSneakSprint = true; config.debugScreen = true;
+        config.experimentalFeaturesEnabled = true; // round-5 AngleSnap opt-in
         auto settings = runtimeSettings(config, 0, ownedFeatureSlotMask);
         check(settings.on(Feature::AutoTool) && settings.on(Feature::EffectTimer)
             && settings.on(Feature::AngleSnap) && settings.on(Feature::ToggleSneakSprint)

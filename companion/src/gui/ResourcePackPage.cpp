@@ -10,6 +10,13 @@
 
 namespace praxis::companion {
 ResourcePackAction drawResourcePackApplyControls(packs::PackPlan const& plan,packs::TitlePackView const& backend){
+#ifdef PRAXIS_LL2660_PORT
+    // 26.60 cannot apply or reload packs. Dead disabled buttons would only
+    // invite retries, so this port draws no apply controls at all; the page
+    // banner already states the limitation.
+    (void)plan;(void)backend;
+    return ResourcePackAction::None;
+#else
     bool allowed=plan.validation==packs::ApplyResult::Valid&&backend.available&&!backend.busy&&backend.current.known;
     bool reloadAllowed=backend.available&&!backend.busy&&backend.current.known&&backend.canReload
         &&(backend.inWorld||(allowed&&!plan.proposed.empty()));
@@ -28,6 +35,7 @@ ResourcePackAction drawResourcePackApplyControls(packs::PackPlan const& plan,pac
     if(!allowed)return ResourcePackAction::None;
     if(apply&&changes)return ResourcePackAction::Apply;
     return reload&&backend.canReload&&!plan.proposed.empty()?ResourcePackAction::Reload:ResourcePackAction::None;
+#endif
 }
 void drawResourcePackPage(packs::AppliedStackView const& supplied){
     struct Drain {~Drain(){packs::drainPackDiagnostics();}} drain;
@@ -52,18 +60,23 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
     if(!proposed&&catalog.complete&&current.known)fromCurrent();
     ImGui::TextUnformatted("リソースパック");
 #ifdef PRAXIS_LL2660_PORT
-    ImGui::TextColored(ImVec4{1.0f,0.70f,0.25f,1.0f},
-        "Minecraft 1.26.60: リソースパック切り替え・再読み込みは未対応");
+    ImGui::PushStyleColor(ImGuiCol_Text,ImVec4{1.0f,0.70f,0.25f,1.0f});
+    ImGui::TextWrapped("Minecraft 1.26.60: リソースパック切り替え・再読み込みは未対応");
+    ImGui::PopStyleColor();
     ImGui::TextWrapped("パック一覧の閲覧はできますが、ワールド内のテクスチャ更新はまだ動作しません。");
 #endif
+    if(ImGui::CollapsingHeader("操作方法・対応範囲")){
     if(backend.r24AuthorizedClone)
         ImGui::TextWrapped("パックを選択して、Minecraftの全リソースを再読み込みできます（複製ワールド限定）。");
+#ifndef PRAXIS_LL2660_PORT
     else
         ImGui::TextWrapped("手順: 1. 一覧を読む / 2. 候補と順序を選ぶ / 3.「選択を適用」/ 4. 構成照合と見た目を確認する。");
+#endif
     if(backend.inWorld&&!backend.r24AuthorizedClone)
         ImGui::TextWrapped("「現在の有効構成を再読込」は候補を適用せず、現在有効なファイルだけを再読込します。新規・削除ファイルの検出や非対応カテゴリの反映には再入場が必要です。構成変更はこのセッションに適用します。保存には通常のグローバルリソース設定を使用してください。");
     if(!backend.r24AuthorizedClone)
         ImGui::TextWrapped("texture フォルダを含むローカルパックを候補にできます。字体・shader・material・model・UI・behavior・依存・subpack はこの候補では適用できません。必須 pack は通常の Minecraft の管理機能を使用してください。");
+    }
     // The old R24-only bootstrap never populated ordinary 26.60 worlds.
     // This is UI discovery only; native User/Dev ownership, pack signature
     // and the safety admission remain checked by the engine before apply.
@@ -134,7 +147,7 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
     }
     if(backend.inWorld&&backend.serverPackContext&&!backend.r24AuthorizedClone){
         ImGui::SeparatorText("サーバー／ワールド専用RPの共存状況");
-        ImGui::Text("マルチプレイ %s / Level RP %zu / Full Stack %zu / Global対象 %s",
+        ImGui::TextWrapped("マルチプレイ %s / Level RP %zu / Full Stack %zu / Global対象 %s",
             backend.serverMultiplayer?"あり":"なし",backend.nativeLevelPackCount,
             backend.nativeFullPackCount,backend.nativeGlobalIncluded?"あり":"なし");
         ImGui::TextWrapped("粉雪texture解決元: %s",packs::serverAssetLayerJa(backend.powderSnowSource));
@@ -338,7 +351,7 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
         if(!lastRequest.empty())ImGui::TextWrapped("%s",lastRequest.c_str());
         if(ImGui::CollapsingHeader("詳細：操作状態とテクスチャ診断")){
             ImGui::TextWrapped("%s",backend.status.c_str());
-            ImGui::Text("Global RP %zu / Level RP %zu / Full Stack %zu",
+            ImGui::Text("全体RP %zu / ワールドRP %zu / 合計スタック %zu",
                 backend.current.order.size(),backend.nativeLevelPackCount,
                 backend.nativeFullPackCount);
             ImGui::TextWrapped("旧・粉雪PNGの事前検証は任意の診断です。一般の画像パック切替には不要です。");
@@ -359,7 +372,7 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
             auto [proofValid,proof]=packs::localTerrainAtlasProofControl().view();
             if(proofValid&&proof.stagedToken==stage.token
                 &&stage.phase==packs::LocalOverlayStagePhase::Decoded)
-                ImGui::Text("Atlas %s / UV %s / PNG %ux%u",
+                ImGui::Text("アトラス %s / UV %s / PNG %ux%u",
                     proof.sameAtlasManager?"一致":"未確認",
                     packs::terrainUvGeometryValid(proof)?"正常":"未確認",
                     stage.width,stage.height);
@@ -405,11 +418,18 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
     }
     if(!backend.r24AuthorizedClone||ImGui::CollapsingHeader("すべてのローカルパックと互換性診断")){
     ImGui::SeparatorText("ローカル一覧");
+    static char catalogSearch[128]{};
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::InputTextWithHint("##catalog_search","パック名・バージョンで検索",catalogSearch,sizeof(catalogSearch));
+    std::vector<std::size_t> visible;
+    for(std::size_t i=0;i<catalog.packs.size();++i){auto const& p=catalog.packs[i];
+        if(!catalogSearch[0]||p.name.find(catalogSearch)!=std::string::npos||p.version.find(catalogSearch)!=std::string::npos)visible.push_back(i);}
+    ImGui::TextDisabled("%zu / %zu 件",visible.size(),catalog.packs.size());
     ImGuiListClipper clipper;
     float rowHeight=backend.r24AuthorizedClone?104.f:152.f;
-    clipper.Begin(int(catalog.packs.size()),rowHeight+ImGui::GetStyle().ItemSpacing.y);
+    clipper.Begin(int(visible.size()),rowHeight+ImGui::GetStyle().ItemSpacing.y);
     while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i){
-        auto const& p=catalog.packs[i];
+        auto const& p=catalog.packs[visible[static_cast<std::size_t>(i)]];
         ImGui::PushID(p.key.c_str());
         ImGui::BeginChild("##pack",{0,rowHeight},ImGuiChildFlags_Borders);
         if(backend.r24AuthorizedClone){

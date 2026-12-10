@@ -110,6 +110,7 @@
     "durabilityInformation": false
   },
   "featureSlotSchema": 1,
+  "experimentalFeaturesEnabled": false,
   "keybindModifiers": [
     8,
     8,

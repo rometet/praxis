@@ -8,13 +8,23 @@ int main() {
     unsigned n{};
     auto test=[&](bool v,char const* label){++n;if(!v){std::cerr<<"FAIL "<<label<<"\n";throw 1;}};
     try {
-        test(!fastRightExtraUseSupported("minecraft:experience_bottle"),"XP-bottle no-op guarded");
+        test(fastRightExtraUseSupported("minecraft:experience_bottle"),
+            "XP bottle is no longer hardcoded out of FastRightClick");
         test(fastRightExtraUseSupported("minecraft:bone_meal"),"bone meal remains eligible");
         test(fastRightExtraUseSupported("minecraft:egg"),"other item behavior preserved");
-        test(fastPlacementSafeNetworkScope(false,false),"FBP local single-player permitted");
-        test(!fastPlacementSafeNetworkScope(true,false),"FBP remote dedicated multiplayer veto");
-        test(!fastPlacementSafeNetworkScope(false,true),"FBP session multiplayer veto");
-        test(!fastPlacementSafeNetworkScope(true,true),"FBP multiplayer signals combined veto");
+        test(fastRightExtraUseSupported(""),"unknown/empty item id is not specially suppressed");
+        test(fastRightAirUseBurst(false,16)==1,"air use is capped at the native one-transaction-per-tick channel");
+        test(fastRightAirUseBurst(false,0)==0,"zero configured air uses stays zero");
+        test(fastRightAirUseBurst(true,16)==1,"block-targeted use also uses the single packet transaction");
+        test(fastRightAirUseBurst(true,64)==1,"no configured burst can exceed one native action per packet");
+        test(fastPlacementTargetAcceptable(false,false),
+            "FBP offline movement rearm does not depend on a stale hit");
+        test(!fastPlacementTargetAcceptable(true,false),
+            "FBP multiplayer still rejects a stale unsnapped hit");
+        test(fastPlacementTargetAcceptable(true,true),
+            "FBP multiplayer accepts the current support and face");
+        // No separate multiplayer enable gate exists: the persisted master
+        // toggle auto-arms the bounded remote trial (see the auto-arm block).
         test(fastPlacementCompetingBlockRepeat(false,true,true),
             "offline FastRightClick advanced mode owns placement");
         test(!fastPlacementCompetingBlockRepeat(false,true,false),
@@ -25,6 +35,29 @@ int main() {
             "BDS FastRightClick advanced checkbox cannot veto native FBP");
         test(!fastPlacementCompetingBlockRepeat(true,false,true),
             "BDS fast block trial independent from disabled FastRightClick");
+        // The persisted master toggle is the only enable control: a remote join
+        // auto-arms without any second gate, a rollback trip is a bounded
+        // cooldown rather than a permanent world lockout, and OFF/ON resets the
+        // per-world latch.
+        test(fastPlacementAutoArmAllowed(true,true,false,false,0,10,0,7),
+            "master ON auto-arms a joined multiplayer world");
+        test(!fastPlacementAutoArmAllowed(false,true,false,false,0,10,0,7),
+            "master OFF never arms");
+        test(!fastPlacementAutoArmAllowed(true,false,false,false,0,10,0,7),
+            "offline path does not need the remote trial");
+        test(!fastPlacementAutoArmAllowed(true,true,true,false,0,10,0,7),
+            "already armed is not re-armed");
+        test(!fastPlacementAutoArmAllowed(true,true,false,false,0,10,7,7),
+            "already armed world latch is not re-armed");
+        test(!fastPlacementAutoArmAllowed(true,true,false,true,100,150,0,7),
+            "trip keeps vanilla timing during the cooldown");
+        test(fastPlacementAutoArmAllowed(true,true,false,true,100,300,0,7),
+            "trip retries after the bounded cooldown");
+        test(!fastPlacementAutoArmAllowed(true,true,false,true,0,999,0,7),
+            "missing trip tick cannot bypass the cooldown");
+        test(fastPlacementAutoArmAllowed(true,true,false,false,0,10,0,8)
+            &&fastPlacementAutoArmAllowed(true,true,false,false,0,10,0,9),
+            "each new world has its own one-shot arm latch");
         FastPlacementRemoteFence remoteFence{};
         test(!remoteFence.reserve(0,1,0,0,0,1),"remote no generation");
         test(!remoteFence.reserve(1,0,0,0,0,1),"remote no native tick");
@@ -34,6 +67,41 @@ int main() {
         test(!remoteFence.reserve(1,12,2,2,3,1),"remote 2 ticks blocked");
         test(!remoteFence.reserve(1,13,1,2,3,1),"remote same support face blocked");
         test(remoteFence.reserve(1,13,2,2,3,1),"remote distinct support after 3 ticks");
+        // Round-3 regression: a native attempt that demonstrably had no effect
+        // must release its reservation so it can be retried after the cadence
+        // floor instead of starving every later call for 64 ticks.
+        FastPlacementPendingFence effectFence;
+        test(effectFence.admit(1,10,4,5,6,2,3),"no-effect first attempt reserved");
+        test(!effectFence.admit(1,13,4,5,6,2,3),"pending duplicate blocked before release");
+        test(effectFence.release(1,4,5,6,2),"reservation released after no native effect");
+        test(!effectFence.release(1,4,5,6,2),"second release is a no-op");
+        test(effectFence.admit(1,13,4,5,6,2,3),"same target retried after the cadence floor");
+        test(!effectFence.admit(1,14,9,9,9,2,3),"release does not erase the global cadence floor");
+        test(!effectFence.release(2,4,5,6,2),"release from another world is rejected");
+        test(!fastPlacementNativeEffect(false,false),
+            "timing write alone without a build clock or block change is not acceleration");
+        test(fastPlacementNativeEffect(true,false),"build clock movement proves a native build");
+        test(fastPlacementNativeEffect(false,true),"occupied destination proves a native build");
+        test(fastPlacementNativeEffectDetailed(false,false,true),
+            "BuildContext last-built movement proves a native build without a clock update");
+        test(!fastPlacementNativeEffectDetailed(false,false,false),
+            "no clock, destination or BuildContext movement is a no-op");
+        test(fastPlacementNativeEffectDetailed(true,false,false),
+            "clock movement remains sufficient evidence");
+        test(fastPlacementTrialScale(200.f,150.f)>0.74f
+            && fastPlacementTrialScale(200.f,150.f)<0.76f,
+            "remote trial scale is 150/200");
+        test(fastPlacementTrialScale(200.f,50.f)==0.25f,"offline trial scale is 50/200");
+        test(fastPlacementTrialScale(0.f,50.f)==1.f,"invalid original delay keeps vanilla scale");
+        test(fastPlacementTrialScale(200.f,0.f)==1.f,"invalid trial delay keeps vanilla scale");
+        test(fastPlacementTrialScale(100.f,200.f)==1.f,"longer trial delay is never applied");
+        test(fastPlacementTrialScale(1000.f,20.f)==0.05f,"trial scale has a bounded floor");
+        test(fastPlacementNoEffectStopLimit>=4,"no-effect stop is bounded but not immediate");
+        FastPlacementRemoteFence cadenceFence;
+        test(cadenceFence.reserve(1,10,1,2,3,1,6),"configurable cadence admits the first placement");
+        test(!cadenceFence.reserve(1,15,2,2,3,1,6),"configurable cadence blocks before six ticks");
+        test(cadenceFence.reserve(1,16,2,2,3,1,6),"configurable cadence admits at six ticks");
+        test(!cadenceFence.reserve(1,17,3,2,3,1,0),"cadence below the safety floor is clamped to three ticks");
         test(!remoteFence.reserve(1,13,2,2,4,1),"remote repeated tick blocked");
         test(remoteFence.reserve(2,1,2,2,3,1),"remote new world resets");
         remoteFence.reset();
@@ -118,6 +186,15 @@ int main() {
         test(fastClickAdmitted(FastClickDecision::RepeatRight,blockItem),"block placement requires explicit opt-in");
         auto airItem=gate;airItem.blockHit=false;
         test(fastClickAdmitted(FastClickDecision::RepeatRight,airItem),"nonblock item air use");
+        auto experienceBottle=airItem;
+        experienceBottle.itemUsable=true;
+        experienceBottle.blockItem=false;
+        experienceBottle.longUseAction=false;
+        test(fastClickAdmitted(FastClickDecision::RepeatRight,experienceBottle),
+            "experience bottle is admitted to the ordinary air-use path");
+        experienceBottle.longUseAction=true;
+        test(!fastClickAdmitted(FastClickDecision::RepeatRight,experienceBottle),
+            "a charge/food-style long use is still protected");
         airItem.airUseAllowed=false;
         test(!fastClickAdmitted(FastClickDecision::RepeatRight,airItem),"air use optional");
         auto holdUse=gate;holdUse.longUseAction=true;
@@ -178,6 +255,9 @@ int main() {
         test(!validRuntimeConfig(config),"high-throughput right overflow rejected");
         config.fastRightClickOptions.clicksPerTick=16;
         config.fastRightClick=true;config.fastLeftClick=true;
+        // Round 5 quarantines these modules behind the explicit opt-in; this
+        // test keeps asserting their independent runtime gates once opted in.
+        config.experimentalFeaturesEnabled=true;
         auto s=runtimeSettings(config,kAllRenderPasses,featureRegistryBit(29)|featureRegistryBit(30));
         test(s.on(Feature::FastRightClick)&&s.on(Feature::FastLeftClick),"separate module gates");
         test(!s.on(Feature::FlexibleBlockPlacement)&&!s.on(Feature::AccurateBlockPlacement),"other placement modes unchanged");

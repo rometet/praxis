@@ -10,7 +10,9 @@
 #include "platform/HandRestock.h"
 #include "platform/InventoryRequest.h"
 #include "platform/InventoryActions.h"
-#include "platform/ItemScrollerExtras.h"
+#include "platform/InventoryActions.h"
+#include "platform/CommandKeysRuntime.h"
+#include "core/CommandKeysConfig.h"
 #include "render/Renderer.h"
 #include "render/WorldOverlays.h"
 #include "gui/GuiBridge.h"
@@ -20,10 +22,14 @@
 #include "runtime/InformationRuntime.h"
 #include "runtime/GameplayRuntime.h"
 #include "runtime/DeathLog.h"
+#include "runtime/ShapeWorldStore.h"
+#include "core/ShapeWorldScope.h"
 #include "ll/api/Config.h"
 #include "runtime/ConfigCodec.h"
 #include "runtime/ProfileDocument.h"
 #include "mc/client/player/LocalPlayer.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/storage/LevelData.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include <Windows.h>
 #include <array>
@@ -49,13 +55,119 @@ std::array<bool, map::mapActionCount> previousMapActionKeyDown{};
 bool configDirty{};
 std::uint64_t configRevision{};
 std::chrono::steady_clock::time_point configChangedAt{};
+// CommandKeys is applied from the same persisted RuntimeConfig document. The
+// last applied copy prevents reconfiguring the scheduler every frame while the
+// scheduler itself keeps its own new-keypress edge state.
+CommandKeysConfig appliedCommandKeys{};
+bool commandKeysApplied{};
 LocalPlayer const* observedPlayer{};
 Dimension const* observedDimension{};
 std::array<bool, featureCount> previousModuleKeyDown{};
+bool previousShapeOverlayToggleKeyDown{};
+bool previousFastBlockPlacementToggleKeyDown{};
 const auto disabledSettings = std::make_shared<Settings const>();
+
+// Bounded per-world/dimension MiniHUD shape registry. The active bucket is
+// saved before a world/dimension transition and the destination bucket is
+// loaded after it; no bucket can be read by another world.
+ShapeWorldRegistry shapeWorldRegistry;
+std::string activeShapeWorldKey;
+std::string activeShapeWorldLabel;
+int activeShapeWorldDimension{};
+bool shapeWorldLoaded{};
+bool shapeWorldDirty{};
+bool shapeWorldStoreUnavailable{};
+
+std::filesystem::path shapeWorldPath() {
+    if (configPath.empty()) return {};
+    return configPath.parent_path() / "minihud-shapes.json";
+}
+
+void ensureShapeWorldLoadedLocked() {
+    if (shapeWorldLoaded) return;
+    shapeWorldLoaded = true;
+    auto const path = shapeWorldPath();
+    if (path.empty()) return;
+    shapeWorldStoreUnavailable = !loadShapeWorldStore(path, shapeWorldRegistry);
+    if (shapeWorldStoreUnavailable)
+        logGuiInfo("MiniHUD world shape store was unreadable; starting from the global list");
+}
+
+bool flushShapeWorldLocked() {
+    if (!shapeWorldDirty) return true;
+    auto const path = shapeWorldPath();
+    if (path.empty() || !saveShapeWorldStore(path, shapeWorldRegistry)) {
+        static bool logged{};
+        if (!logged) {
+            logged = true;
+            logGuiInfo("MiniHUD world shape store save failed; changes stay in memory and will retry");
+        }
+        return false;
+    }
+    shapeWorldDirty = false;
+    return true;
+}
+
+void saveActiveShapeWorldLocked() {
+    if (activeShapeWorldKey.empty()) return;
+    if (shapeWorldRegistry.put(activeShapeWorldKey, activeShapeWorldLabel,
+            activeShapeWorldDimension, config.shapeOverlay))
+        shapeWorldDirty = true;
+}
+
+void syncShapeWorldLocked(LocalPlayer& player) {
+    ensureShapeWorldLoadedLocked();
+    std::string levelId;
+    std::string levelName;
+    try {
+        auto& level = player.getLevel();
+        levelId = level.getLevelId();
+        levelName = level.getLevelData().mLevelName.get();
+    } catch (...) {
+        return;
+    }
+    int const dimension = static_cast<int>(player.getDimensionId());
+    auto key = makeShapeWorldKey(levelId, levelName, dimension);
+    if (key.empty()) {
+        saveActiveShapeWorldLocked();
+        (void)flushShapeWorldLocked();
+        activeShapeWorldKey.clear();
+        activeShapeWorldLabel.clear();
+        return;
+    }
+    if (key == activeShapeWorldKey) return;
+
+    // Persist the world we are leaving before replacing the live options.
+    saveActiveShapeWorldLocked();
+    auto const label = makeShapeWorldLabel(levelName, dimension);
+    if (auto stored = shapeWorldRegistry.find(key)) {
+        config.shapeOverlay = *stored;
+        ++configRevision;
+        configDirty = true;
+        configChangedAt = std::chrono::steady_clock::now();
+    } else {
+        // First visit: the current list becomes this world/dimension's seed.
+        if (shapeWorldRegistry.put(key, label, dimension, config.shapeOverlay))
+            shapeWorldDirty = true;
+    }
+    activeShapeWorldKey = std::move(key);
+    activeShapeWorldLabel = label;
+    activeShapeWorldDimension = dimension;
+    (void)flushShapeWorldLocked();
+}
+
+void leaveShapeWorldLocked() {
+    saveActiveShapeWorldLocked();
+    (void)flushShapeWorldLocked();
+    activeShapeWorldKey.clear();
+    activeShapeWorldLabel.clear();
+    activeShapeWorldDimension = 0;
+}
 
 bool flushConfigLocked() {
     if (!configDirty) return true;
+    saveActiveShapeWorldLocked();
+    (void)flushShapeWorldLocked();
     if (configPath.empty() || !queueConfigSave(config, configPath,configSourceDocument,configEdits)) return false;
     configDirty = false;
     return true;
@@ -79,6 +191,16 @@ bool gameHasFocus() noexcept {
 }
 
 bool toggleFeatureRequest(Feature feature) {
+    // Round-5 amendment: a saved experimental module must not be switched from
+    // an old toggle key while the explicit experimental opt-in is off. The
+    // persisted value is left exactly as it was.
+    if (isQuarantinedFeature(feature) && !config.experimentalFeaturesEnabled) {
+        char message[160]{};
+        sprintf_s(message, "Keybind ignored for quarantined experimental feature %s (opt-in OFF)",
+                  featureNames[static_cast<unsigned>(feature)]);
+        logGuiInfo(message);
+        return false;
+    }
     bool* value{};
     switch (feature) {
     case Feature::NoRender: value = &config.noRender.enabled; break;
@@ -130,11 +252,42 @@ unsigned currentModifiers() noexcept {
  return modifierBits((GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
   (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,(GetAsyncKeyState(VK_MENU)&0x8000)!=0);
 }
+// Standalone cards have no Feature slot; their toggle keys are polled beside
+// the module keybinds with the same edge and modifier rules.
+bool toggleStandaloneField(bool& field, char const* label) {
+    field = !field;
+    ++configRevision;
+    configDirty = true;
+    configChangedAt = std::chrono::steady_clock::now();
+    char message[160]{};
+    sprintf_s(message, "Keybind toggled %s: %s", label, field ? "ON" : "OFF");
+    logGuiInfo(message);
+    return true;
+}
+void pollStandaloneToggleKeybinds(bool dispatch) {
+    auto const modifiers = currentModifiers();
+    bool const shapeDown = config.shapeOverlayToggleKey > 0 && config.shapeOverlayToggleKey < 256
+        && (GetAsyncKeyState(config.shapeOverlayToggleKey) & 0x8000) != 0;
+    if (dispatch && shapeDown && !previousShapeOverlayToggleKeyDown
+        && modifiersMatch(config.shapeOverlayToggleModifiers, modifiers))
+        (void)toggleStandaloneField(config.shapeOverlay.enabled, "MiniHUD");
+    previousShapeOverlayToggleKeyDown = shapeDown;
+    bool const fastDown = config.fastBlockPlacementToggleKey > 0 && config.fastBlockPlacementToggleKey < 256
+        && (GetAsyncKeyState(config.fastBlockPlacementToggleKey) & 0x8000) != 0;
+    // FastBlockPlacement is quarantined as a standalone experimental card. Its
+    // old toggle key is inert until the experimental page opt-in is enabled.
+    if (dispatch && fastDown && !previousFastBlockPlacementToggleKeyDown
+        && config.experimentalFeaturesEnabled
+        && modifiersMatch(config.fastBlockPlacementToggleModifiers, modifiers))
+        (void)toggleStandaloneField(config.fastBlockPlacement, "FastBlockPlacement");
+    previousFastBlockPlacementToggleKeyDown = fastDown;
+}
 void pollModuleKeybinds(bool dispatch) {
     auto const modifiers=currentModifiers();
     bool const mapDown = config.mapToggleKey > 0 && (GetAsyncKeyState(config.mapToggleKey) & 0x8000) != 0;
     if (dispatch && mapDown && !previousMapKeyDown && modifiersMatch(config.mapToggleModifiers,modifiers)) toggleMapEnabled();
     previousMapKeyDown = mapDown;
+    pollStandaloneToggleKeybinds(dispatch);
     for (unsigned i = 0; i < featureCount; ++i) {
         // Only implemented slots can dispatch; reserved future slots persist.
         if (!(ownedFeatureSlotMask & (1u<<i))) {previousModuleKeyDown[i]=false;continue;}
@@ -175,6 +328,27 @@ void pollMapKeybinds(bool dispatch) {
     }
 }
 
+// Apply the saved CommandKeys profile exactly once per config revision. This is
+// not a user-facing arm step: the persisted enable toggle is the only switch.
+// Invalid/conflicting profiles stay saved but are not armed, so the UI can show
+// the conflict while gameplay stays safe.
+void syncCommandKeysLocked(RuntimeConfig const& next) {
+    if (commandKeysApplied && next.commandKeys == appliedCommandKeys) return;
+    appliedCommandKeys = next.commandKeys;
+    commandKeysApplied = true;
+    if (!next.commandKeys.enableOnStart) {
+        (void)configureCommandKeys({});
+        return;
+    }
+    auto macros = commandKeysFromConfig(next.commandKeys);
+    bool const safe = !macros.empty() && validCommandKeyProfile(macros)
+        && std::all_of(macros.begin(), macros.end(), [](CommandKeyMacro const& macro) {
+            return commandKeySafeKey(macro.hotkey.key) && macro.mode != CommandKeyMode::Type;
+        });
+    if (safe) (void)configureCommandKeys(std::move(macros));
+    else (void)configureCommandKeys({});
+}
+
 // Called under serviceMutex from the render/tick callbacks; no game object is retained or dereferenced.
 void serviceFrame() {
     if (!active) return;
@@ -192,6 +366,12 @@ void serviceFrame() {
     if (settingsChanged(*settings(), next)) {
         publishedSettings.store(std::make_shared<Settings const>(next), std::memory_order_release);
     }
+    // QuickTrade was removed from production by user request (USER-QA-20261126).
+    // quickTradeEnableOnStart stays in the saved profile for compatibility but is
+    // deliberately ignored; the old confirmation keys do nothing.
+    // CommandKeys keeps its saved profile and applies it once per change. No
+    // command is sent on startup/join; the runtime requires a new key press.
+    syncCommandKeysLocked(config);
     pollWeatherChangerDiagnostics(config.weatherChanger);
     frameHudNeeded.store(next.on(Feature::ChunkBorder) && next.chunkBorder.showHud
                          && chunkHudPlayerSeen.load(std::memory_order_acquire), std::memory_order_release);
@@ -234,6 +414,13 @@ bool loadRuntimeConfig(std::filesystem::path const& path) {
     configSourceDocument=*content;
     configEdits={};
     configPath = path;
+    commandKeysApplied=false;
+    shapeWorldRegistry.clear();
+    shapeWorldLoaded = false;
+    shapeWorldDirty = false;
+    activeShapeWorldKey.clear();
+    activeShapeWorldLabel.clear();
+    shapeWorldStoreUnavailable = false;
     configureInformationRuntime(config.informationOptions);
     if (!startConfigStorage(std::filesystem::absolute(path))) return false;
     // The v1 migration uses the same owned atomic writer as later edits.
@@ -341,6 +528,7 @@ void deactivateRuntime() noexcept {
     cancelUnifiedHotkeyCapture();
     std::lock_guard lock(serviceMutex);
     flushConfigLocked();
+    leaveShapeWorldLocked();
     active = false;
     runtimeReady=false;
     stopDeathLog();
@@ -388,6 +576,7 @@ void updateWorld(LocalPlayer& player) {
         resetInformationRuntime();
         worldGeneration.fetch_add(1, std::memory_order_acq_rel);
     }
+    syncShapeWorldLocked(player);
     auto const position = player.getPosition();
     int const x = blockFloor(position.x), z = blockFloor(position.z);
     chunkHudX.store(chunkCoordinate(x), std::memory_order_relaxed);
@@ -395,6 +584,12 @@ void updateWorld(LocalPlayer& player) {
     chunkHudInX.store(positiveMod(x, 16), std::memory_order_relaxed);
     chunkHudInZ.store(positiveMod(z, 16), std::memory_order_relaxed);
     chunkHudY.store(blockFloor(position.y), std::memory_order_relaxed);
+    playerWorldX.store(position.x, std::memory_order_relaxed);
+    playerWorldY.store(position.y, std::memory_order_relaxed);
+    playerWorldZ.store(position.z, std::memory_order_relaxed);
+    auto const rotation=player.getRotation();
+    playerWorldPitch.store(rotation.x, std::memory_order_relaxed);
+    playerWorldYaw.store(rotation.y, std::memory_order_relaxed);
     chunkHudPlayerSeen.store(true, std::memory_order_release);
     updateMap(player, worldGeneration.load(std::memory_order_acquire));
     serviceFrame();
@@ -431,11 +626,12 @@ void resetWorldRuntime() noexcept {
     resetFlexiblePlacement();
     resetGameplayRuntime();
     resetDeathLog();
-    resetItemScrollerExtras();
+    resetInventoryActions();
     packs::invalidateWorldPackOperation();
     requestCameraCandidateReset();
     cancelUnifiedHotkeyCapture();
     std::lock_guard lock(serviceMutex);
+    leaveShapeWorldLocked();
     retireMap();
     resetInformationRuntime();
     requestHandRestockReset();
@@ -462,5 +658,30 @@ void resetWorldRuntime() noexcept {
         | (1u << static_cast<unsigned>(Feature::ShulkerPreview))
         | featureRegistryBit(unsigned(Feature::InventoryHUD))), std::memory_order_acq_rel);
     worldGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
+std::string miniHudWorldScopeStatus() {
+    std::lock_guard lock(serviceMutex);
+    if (activeShapeWorldKey.empty()) return "ワールド未接続（グローバル形状）";
+    return activeShapeWorldLabel + " / 保存済み " + std::to_string(shapeWorldRegistry.size()) + " 件";
+}
+
+bool resetCurrentMiniHudShapeWorld() noexcept {
+    try {
+        std::lock_guard lock(serviceMutex);
+        if (activeShapeWorldKey.empty()) return false;
+        // Reset means this world/dimension really gets an empty shape list; if
+        // the bucket were simply erased, the next profile flush would put the
+        // current list straight back.
+        config.shapeOverlay = ShapeOverlayOptions{};
+        shapeWorldDirty = true;
+        saveActiveShapeWorldLocked();
+        ++configRevision;
+        configDirty = true;
+        configChangedAt = std::chrono::steady_clock::now();
+        return flushShapeWorldLocked();
+    } catch (...) {
+        return false;
+    }
 }
 } // namespace praxis::companion

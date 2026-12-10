@@ -79,7 +79,7 @@ int main(){
         current.order[0].subpack="default";
         check(packCurrentState(p,current)==PackCurrentState::ReadOnlyActive,"active named-subpack header must not be mislabeled inactive");
         check(!matchesApplied(p,current.order[0])&&!appliedTo(p,current).value(),"display observation does not relax native/editable match");
-        current.order[0].subpack.clear();current.order[0].packType=0;
+        current.order[0].subpack.clear();current.order[0].packType=7;
         check(packCurrentState(p,current)==PackCurrentState::ReadOnlyActive&&!matchesApplied(p,current.order[0]),"unexpected native type remains active for display but grants no editing permission");
         current.order[0].packType=6;p.selectable=false;
         check(packCurrentState(p,current)==PackCurrentState::ReadOnlyActive,"unsupported content currently active is shown as active read-only");}

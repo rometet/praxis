@@ -21,4 +21,6 @@ void adjustZoomMouse(short& dx, short& dy);
 void resetWorldRuntime() noexcept;
 void activateRuntime();
 void deactivateRuntime() noexcept;
+std::string miniHudWorldScopeStatus();
+bool resetCurrentMiniHudShapeWorld() noexcept;
 } // namespace praxis::companion

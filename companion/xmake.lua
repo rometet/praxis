@@ -1,4 +1,4 @@
-﻿add_rules("mode.debug", "mode.release")
+add_rules("mode.debug", "mode.release")
 option("levimc_repo")
     set_default("https://github.com/LiteLDev/xmake-repo.git")
     set_showmenu(true)
@@ -12,13 +12,21 @@ option("target_type")
     set_showmenu(true)
 option_end()
 
-add_requires("levilamina f28a4b5dd6454948f163b4649238dfecabb7485f", {configs = {target_type = "client"}})
--- Issue #276: bind exact mapped 26.60.05 Windows client symbols.
-add_requires("bedrockdata v26.60.5-client.3")
-add_requireconfs("**.bedrockdata", {version = "v26.60.5-client.3", override = true})
+-- Use the LL v26.60.8 client SDK and the exact matching
+-- Minecraft 26.60.05 client runtime data declared by LeviLamina lip.toml.
+add_requires("levilamina 26.60.8", {configs = {target_type = "client"}})
+add_requires("bedrockdata v26.60.5-client.16")
+add_requireconfs("**.bedrockdata", {version = "v26.60.5-client.16", override = true})
 add_requires("levibuildscript 0.6.1")
+add_requires("nlohmann_json 3.12.0")
 add_requires("imgui v1.91.9", {configs = {shared = false, win32 = true, dx11 = true, no_demo_windows = true}})
-set_toolchains("clang-cl")
+-- Toolchain is overridable for host-only tests on QA boxes without clang-cl
+-- (configure with --toolchain=msvc); production DLL builds keep the clang-cl default.
+option("toolchain")
+    set_default("clang-cl")
+    set_showmenu(true)
+option_end()
+set_toolchains(get_config("toolchain"))
 set_runtimes("MD")
 set_languages("c++20")
 add_defines("NOMINMAX", "UNICODE", "PRAXIS_LL2660_PORT")
@@ -27,7 +35,8 @@ add_cxflags("/utf-8", "/EHs", "-Wno-invalid-offsetof", "-Wno-microsoft-cast", "-
 local integrated_sources = {"src/map/chiyan/TerrainPalette.cpp", "src/map/chiyan/NativeTerrain.cpp", "src/map/TerrainBaker.cpp", "src/map/MapCore.cpp", "src/map/MapPersistence.cpp", "src/map/MapDataSource.cpp",
     "src/map/MapRenderer.cpp", "src/map/MapGraphics.cpp", "src/map/MapRuntime.cpp", "src/runtime/InformationRuntime.cpp",
     "src/runtime/GameplayRuntime.cpp", "src/runtime/DeathLog.cpp",
-    "src/render/InformationHud.cpp", "src/render/NativeDurabilityHud.cpp", "src/render/PlayerHud.cpp", "src/gui/HudTools.cpp", "src/runtime/ConfigStorage.cpp"}
+    "src/render/InformationHud.cpp", "src/render/BlockInfoHud.cpp", "src/render/NativeDurabilityHud.cpp", "src/render/PlayerHud.cpp", "src/gui/HudTools.cpp", "src/runtime/ConfigStorage.cpp",
+    "src/runtime/ShapeWorldStore.cpp"}
 
 table.insert(integrated_sources, "src/render/InventoryHud.cpp")
 table.insert(integrated_sources, "src/platform/CameraCandidate.cpp")
@@ -37,9 +46,22 @@ table.insert(integrated_sources, "src/platform/InventoryRequest.cpp")
 table.insert(integrated_sources, "src/platform/InventorySnapshot.cpp")
 table.insert(integrated_sources, "src/platform/HandRestock.cpp")
 table.insert(integrated_sources, "src/platform/InventoryActions.cpp")
-table.insert(integrated_sources, "src/platform/ItemScrollerExtras.cpp")
+-- QuickTrade was removed from production at the user's request (2026-11-26).
+-- The old config field is tolerated; the runtime source is retained only for
+-- its standalone native probe, not the production DLL.
+table.insert(integrated_sources, "src/platform/PickBlockRuntime.cpp")
+table.insert(integrated_sources, "src/platform/BlockInfoRuntime.cpp")
+table.insert(integrated_sources, "src/core/BlockRaycast.cpp")
 table.insert(integrated_sources, "src/platform/FastClick.cpp")
 table.insert(integrated_sources, "src/platform/FastBlockPlacement.cpp")
+table.insert(integrated_sources, "src/platform/TabTpsClient.cpp")
+table.insert(integrated_sources, "src/render/TabTpsHud.cpp")
+table.insert(integrated_sources, "src/platform/CommandKeysRuntime.cpp")
+table.insert(integrated_sources, "src/gui/CommandKeysPage.cpp")
+-- BEI canceled by user directive (USER-QA-20261125): no BEI UI/runtime is built or
+-- registered. Pure core sources remain in src/core/bei for history only; the old
+-- config keys (beiItemCatalog/beiRecipeBrowser/beiBookmarksJson) are tolerated and
+-- ignored.
 
 -- Existing local page plus optional fresh-title normal application route.
 table.insert(integrated_sources, "src/resourcepacks/PackCatalog.cpp")
@@ -101,11 +123,28 @@ target("PraxisCompanionInventoryTransferTests")
     add_files("tests/InventoryTransferTests.cpp")
 target_end()
 
+-- Transfer safety ported from BEI (LGPL-3.0-or-later); see licenses/BarelyEnoughItems/.
+target("PraxisCompanionInventoryTransferSafetyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/InventoryTransferSafetyTests.cpp")
+target_end()
+
 target("PraxisCompanionInventorySortTests")
     set_kind("binary")
     set_default(false)
     add_includedirs("src")
     add_files("tests/InventorySortTests.cpp")
+target_end()
+
+-- LaminaSort (MIT) merge/stacking semantics: same slot states as its own
+-- SortPlannerTest.cpp, driven through Praxis's StackValue/MoveStep.
+target("PraxisCompanionLaminaSortPlannerTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/LaminaSortPlannerTests.cpp")
 target_end()
 
 target("PraxisCompanionHandRestockTests")
@@ -197,7 +236,7 @@ target("PraxisCompanionNativeProbe")
     set_kind("object")
     set_default(false)
     add_includedirs("src", "../src/vendor/kiero")
-    add_files("src/platform/Native.cpp", "src/platform/FlexiblePlacement.cpp", "src/platform/TimeChanger.cpp", "src/platform/WeatherChanger.cpp", "src/platform/EffectPatches.cpp", "src/render/WorldOverlays.cpp", "src/render/LightOverlay.cpp", "src/render/RedstoneOverlay.cpp", "src/render/ShulkerPreview.cpp", "src/gui/GuiBridge.cpp", "src/gui/GuiBackendCoordinator.cpp", "src/gui/StandaloneGuiHost.cpp", "src/gui/LegacyUiFont.cpp", "src/font/CorporateLogoFont.cpp", "../src/vendor/kiero/kiero.cpp")
+    add_files("src/platform/Native.cpp", "src/platform/FlexiblePlacement.cpp", "src/platform/TimeChanger.cpp", "src/platform/WeatherChanger.cpp", "src/platform/EffectPatches.cpp", "src/render/WorldOverlays.cpp", "src/render/LightOverlay.cpp", "src/render/RedstoneOverlay.cpp", "src/render/TechnicalOverlays.cpp", "src/render/HeightmapOverlay.cpp", "src/render/ShulkerPreview.cpp", "src/gui/GuiBridge.cpp", "src/gui/GuiBackendCoordinator.cpp", "src/gui/StandaloneGuiHost.cpp", "src/gui/LegacyUiFont.cpp", "src/font/CorporateLogoFont.cpp", "../src/vendor/kiero/kiero.cpp")
     add_files(table.unpack(integrated_sources))
     add_packages("levilamina", "imgui")
 target_end()
@@ -346,6 +385,32 @@ target("PraxisCompanionChunkBorderTests")
     add_files("tests/ChunkBorderTests.cpp")
 target_end()
 
+-- Bedrock slime chunks, heightmap colours, 3D block grid, simulation ranges.
+target("PraxisCompanionTechnicalOverlayTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TechnicalOverlayTests.cpp")
+target_end()
+
+-- MiniHUD per-world/dimension lifecycle and key isolation (pure policy).
+target("PraxisCompanionShapeWorldScopeTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/ShapeWorldScopeTests.cpp")
+target_end()
+
+-- Real pinned SDK reflection round-trip for newly persisted shape/overlay
+-- fields. Header-only; no game process or native runtime required.
+target("PraxisCompanionShapeConfigReflectionTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/ShapeConfigReflectionTests.cpp")
+    add_packages("levilamina", "nlohmann_json")
+target_end()
+
 target("PraxisCompanionZoomTests")
     set_kind("binary")
     set_default(false)
@@ -367,6 +432,13 @@ target("PraxisCompanionRedstoneOverlayTests")
     add_files("tests/RedstoneOverlayTests.cpp")
 target_end()
 
+target("PraxisCompanionOverlayLabelBasisTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/OverlayLabelBasisTests.cpp")
+target_end()
+
 target("PraxisCompanionShulkerPreviewTests")
     set_kind("binary")
     set_default(false)
@@ -384,14 +456,16 @@ target("PraxisCompanion")
     -- A full local PDB is retained privately, never published with this release.
     add_shflags("/PDBALTPATH:PraxisCompanion.pdb", {force = true})
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "0.1.7-rc.3", modPlatform = "client"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "0.1.7-rc.4", modPlatform = "client"})
     add_includedirs("src", "../src/vendor/kiero")
     add_files("src/Mod.cpp", "src/runtime/Runtime.cpp", "src/MemoryOperators.cpp")
     add_files("src/platform/Native.cpp", "src/platform/FlexiblePlacement.cpp", "src/platform/TimeChanger.cpp", "src/platform/WeatherChanger.cpp", "src/platform/EffectPatches.cpp")
-    add_files("src/render/WorldOverlays.cpp", "src/render/LightOverlay.cpp", "src/render/RedstoneOverlay.cpp", "src/render/ShulkerPreview.cpp")
+    add_files("src/render/WorldOverlays.cpp", "src/render/LightOverlay.cpp", "src/render/RedstoneOverlay.cpp", "src/render/TechnicalOverlays.cpp", "src/render/HeightmapOverlay.cpp", "src/render/ShulkerPreview.cpp")
     add_files("src/gui/GuiBridge.cpp", "src/gui/GuiBackendCoordinator.cpp", "src/gui/StandaloneGuiHost.cpp", "src/gui/LegacyUiFont.cpp", "src/font/CorporateLogoFont.cpp", "../src/vendor/kiero/kiero.cpp")
     add_files("src/resources/praxis_companion.rc")
     add_files(table.unpack(integrated_sources))
+    -- BEI canceled by user directive (USER-QA-20261125): no BEI core in
+    -- production. Pure core sources stay under src/core/bei for history only.
     add_packages("levilamina", "imgui")
     add_syslinks("user32", "dxgi", "d3d11", "d3d12", "delayimp")
     add_syslinks("bcrypt", "psapi")
@@ -475,6 +549,22 @@ target("PraxisCompanionHotkeyModifierTests")
     add_files("tests/HotkeyModifierTests.cpp")
 target_end()
 
+-- Dedicated key page: the single owner of every configurable binding. The test
+-- compiles the production HudTools.cpp directly (PRAXIS_HUD_TOOLS_HEADLESS)
+-- against an owned LHolo ABI double; no game host or OS input is used.
+target("PraxisCompanionHotkeyPageTests")
+    set_kind("binary")
+    set_default(false)
+    add_defines("PRAXIS_HUD_TOOLS_HEADLESS")
+    add_includedirs("src")
+    add_files("tests/HotkeyPageTests.cpp")
+    add_packages("imgui")
+    add_packages("levilamina")
+    add_syslinks("user32")
+    -- Dear ImGui is compiled without a background input thread here, so it does
+    -- not drain the EventQueue by itself; the test frame calls UpdateInputEvents.
+target_end()
+
 -- Production worker, actual pinned SDK serializer/deserializer, owned file I/O.
 target("PraxisCompanionRealConfigStorageTests")
     set_kind("binary")
@@ -542,6 +632,15 @@ target("PraxisCompanionInspectorTests")
     set_default(false)
     add_includedirs("src")
     add_files("tests/InspectorTests.cpp")
+    add_packages("levilamina")
+target_end()
+
+-- Crosshair block line config: proves the flat scalar survives the real SDK codec.
+target("PraxisCompanionBlockInfoHudConfigTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/BlockInfoHudConfigTests.cpp")
     add_packages("levilamina")
 target_end()
 
@@ -749,3 +848,110 @@ target("PraxisCompanionFlexibleFloorStairTests")
     add_includedirs("src")
     add_files("tests/FlexibleFloorStairTests.cpp")
 target_end()
+
+-- TabTPS's pure protocol/state tests are standalone, independent of LL or BDS.
+target("PraxisCompanionTabTpsSourcePortTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TabTpsSourcePortTests.cpp")
+target_end()
+
+target("PraxisCompanionTabTpsProtocolTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TabTpsProtocolTests.cpp")
+target_end()
+
+-- Server-side pure measurement policy tests; no BDS process required.
+target("PraxisCompanionTabTpsServerSamplerTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TabTpsServerSamplerTests.cpp")
+target_end()
+
+-- Build-only native integration probe: catches pinned LL packet/ImGui API drift.
+target("PraxisCompanionTabTpsNativeProbe")
+    set_kind("object")
+    set_default(false)
+    add_includedirs("src")
+    add_files("src/platform/TabTpsClient.cpp", "src/render/TabTpsHud.cpp")
+    add_packages("levilamina", "imgui")
+target_end()
+
+-- CommandKeys policy tests are independent of LL/BDS runtime.
+target("PraxisCompanionCommandKeysPolicyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/CommandKeysPolicyTests.cpp")
+target_end()
+
+-- CommandKeys native event and vanilla command sender compile probe.
+target("PraxisCompanionCommandKeysNativeProbe")
+    set_kind("object")
+    set_default(false)
+    add_includedirs("src")
+    add_files("src/platform/CommandKeysRuntime.cpp")
+    add_packages("levilamina")
+target_end()
+
+-- Pure QuickTrade policy tests (no game process / no network required).
+target("PraxisCompanionQuickTradePolicyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/QuickTradePolicyTests.cpp")
+target_end()
+
+-- Crosshair block information (JADE/WAILA-style) formatting policy, no game process.
+target("PraxisCompanionBlockInfoPolicyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/BlockInfoPolicyTests.cpp")
+target_end()
+-- CommandKeys persisted profile (startup opt-in) policy tests, no game process.
+target("PraxisCompanionCommandKeysConfigTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/CommandKeysConfigTests.cpp")
+target_end()
+-- CommandKeys page: actual ImGui widgets, press-to-bind capture, clear/cancel,
+-- conflicts and Japanese labels. The window is driven by a test key array, not
+-- OS input.
+target("PraxisCompanionCommandKeysUiTests")
+    set_kind("binary")
+    set_default(false)
+    add_defines("PRAXIS_COMMANDKEYS_UI_TEST")
+    add_includedirs("src")
+    add_files("tests/CommandKeysUiTests.cpp", "src/gui/CommandKeysPage.cpp")
+    add_packages("imgui")
+    add_syslinks("user32")
+target_end()
+-- Pick Block (Java pick-block equivalent): pure policy tests, no game process.
+target("PraxisCompanionPickBlockPolicyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/PickBlockPolicyTests.cpp")
+target_end()
+-- QuickTrade native UI/controller integration compile probe.
+target("PraxisCompanionQuickTradeNativeProbe")
+    set_kind("object")
+    set_default(false)
+    add_includedirs("src")
+    add_files("src/platform/QuickTradeRuntime.cpp")
+    add_packages("levilamina")
+target_end()
+
+-- BEI (BarelyEnoughItems, LGPL-3.0-or-later) was canceled by user directive
+-- (USER-QA-20261125, LATEST USER PRIORITY): all BEI tasks are DROPPED BY USER.
+-- No BEI test or probe target is built; pure core sources remain under
+-- src/core/bei for history only, and old config keys are tolerated/ignored.
+-- Upstream provenance: MiracleForest/BarelyEnoughItems @
+-- 410ecfdeb794dd1b7d7844c0e3ea256091b069c8, license bundle in
+-- licenses/BarelyEnoughItems/.

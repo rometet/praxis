@@ -1,13 +1,16 @@
 #pragma once
 
 #include "core/Settings.h"
+#include "core/ExperimentalFeaturePolicy.h"
 #include "core/InventoryHudPolicy.h"
 #include "core/AntiEffectPolicy.h"
 #include "core/InformationPolicy.h"
 #include "core/HotkeyPolicy.h"
+#include "core/CommandKeysConfig.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace praxis::companion {
@@ -22,7 +25,7 @@ struct LoaderVersionView {
     constexpr bool operator==(LoaderVersionView const&) const noexcept = default;
 };
 
-inline constexpr LoaderVersionView kSupportedLoaderVersion{26, 60, 0, false, true};
+inline constexpr LoaderVersionView kSupportedLoaderVersion{26, 60, 8, false, false};
 
 inline constexpr bool supportedLoaderVersion(LoaderVersionView const& version) noexcept {
     return version == kSupportedLoaderVersion;
@@ -46,6 +49,11 @@ struct GuiStyleOptions {
 struct RuntimeConfig {
     int version = 2;
     unsigned featureSlotSchema = praxis::companion::featureSlotSchema;
+    // Round 5: explicit opt-in for the quarantined experimental modules. This is
+    // a new persisted field; documents written before it existed decode with the
+    // default false, so an upgrade never keeps a previously saved experimental
+    // feature active. The individual saved module values are preserved.
+    bool experimentalFeaturesEnabled = false;
     NoRenderSettings noRender{};
     bool fullbright = false;
     float brightness = 25.0f;
@@ -60,6 +68,7 @@ struct RuntimeConfig {
     float zoomMultiplier = 30.0f / 70.0f;
     ZoomOptions zoomOptions{};
     ChunkBorderOptions chunkBorder{};
+    ShapeOverlayOptions shapeOverlay{};
     LightOverlayOptions lightOptions{};
     RedstoneOverlayOptions redstoneOptions{};
     ShulkerPreviewOptions shulkerOptions{};
@@ -87,7 +96,12 @@ struct RuntimeConfig {
     AutoToolOptions autoToolOptions{};
     AngleSnapOptions angleSnapOptions{};
     ToggleSneakSprintOptions toggleSneakSprintOptions{};
-    ItemScrollerOptions itemScrollerOptions{};
+    bool quickTradeEnableOnStart{};
+    bool beiItemCatalog{}; // BEI canceled by user (USER-QA-20261125): tolerated, ignored.
+    bool beiRecipeBrowser{}; // BEI canceled by user (USER-QA-20261125): tolerated, ignored.
+    std::string beiBookmarksJson{}; // BEI canceled by user (USER-QA-20261125): tolerated, ignored.
+ // CommandKeys keeps its own named document ("commandKeys"), never a Feature slot.
+ CommandKeysConfig commandKeys{};
     bool freelook{},freeCamera{};
     bool offhandSwap{};
     CameraOptions freelookOptions{},freeCameraOptions{};
@@ -101,8 +115,26 @@ struct RuntimeConfig {
  bool accurateBlockPlacement{};
  AccuratePlacementOptions accuratePlacementOptions{};
  bool fastRightClick{}, fastLeftClick{}, fastBlockPlacement{};
+ bool fastBlockPlacementRemoteAuto{};
+ int fastBlockPlacementRemoteTicks{3};
  FastClickOptions fastRightClickOptions{8,1,false,false,false,true},fastLeftClickOptions{};
+ // Pick Block: default unbound (0) so an upgrade never steals an existing key.
+ bool pickBlock{};
+ int pickBlockKey{};
+ unsigned pickBlockModifiers{anyModifiers};
+ // Standalone feature cards (MiniHUD shapes, FastBlockPlacement) have no
+ // persisted Feature slot, so their toggle keys live beside the module they
+ // switch. 0 = unbound so an upgrade never steals an existing key.
+ int shapeOverlayToggleKey{};
+ unsigned shapeOverlayToggleModifiers{anyModifiers};
+ int fastBlockPlacementToggleKey{};
+ unsigned fastBlockPlacementToggleModifiers{anyModifiers};
 };
+
+inline bool validPickBlockKey(int key) noexcept {
+    // 0 = unbound. Never grab the function keys the engine reserves.
+    return key >= 0 && key <= 255 && key != 0x79 && key != 0x7A;
+}
 
 inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
     auto validFlexibleKey = [](int key) { return key >= 0 && key <= 255 && key != 0x79 && key != 0x7A; };
@@ -117,10 +149,13 @@ inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
         && validModifiers(config.zoomModifiers) && validModifiers(config.mapToggleModifiers)
         && std::all_of(config.keybindModifiers.begin(),config.keybindModifiers.end(),validModifiers)
         && validInformationOptions(config.informationOptions)
+        && validPickBlockKey(config.pickBlockKey) && validModifiers(config.pickBlockModifiers)
+        && validPickBlockKey(config.shapeOverlayToggleKey) && validModifiers(config.shapeOverlayToggleModifiers)
+        && validPickBlockKey(config.fastBlockPlacementToggleKey) && validModifiers(config.fastBlockPlacementToggleModifiers)
+        && validCommandKeysConfig(config.commandKeys)
         && validAutoToolOptions(config.autoToolOptions)
         && validAngleSnapOptions(config.angleSnapOptions)
         && validToggleSneakSprintOptions(config.toggleSneakSprintOptions)
-        && validItemScrollerOptions(config.itemScrollerOptions)
         && validToolProtectionOptions(config.toolProtectionOptions)
         && validWeaponSwitchOptions(config.weaponSwitchOptions)
         && validHandRestockOptions(config.handRestockOptions)
@@ -139,13 +174,9 @@ inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
         && std::isfinite(config.chunkBorder.lineWidth)
         && config.chunkBorder.lineWidth >= 0.5f && config.chunkBorder.lineWidth <= 5.0f
         && config.chunkBorder.lineBudget >= 256 && config.chunkBorder.lineBudget <= 8192
-        && config.lightOptions.range >= 1 && config.lightOptions.range <= 16
-        && config.lightOptions.spawnThreshold >= 0 && config.lightOptions.spawnThreshold <= 15
-        && config.lightOptions.scanBudget >= 1 && config.lightOptions.scanBudget <= 64
-        && config.lightOptions.drawBudget >= 16 && config.lightOptions.drawBudget <= 2048
-        && config.redstoneOptions.range >= 1 && config.redstoneOptions.range <= 16
-        && config.redstoneOptions.scanBudget >= 1 && config.redstoneOptions.scanBudget <= 64
-        && config.redstoneOptions.drawBudget >= 16 && config.redstoneOptions.drawBudget <= 2048
+        && validShapeOverlayOptions(config.shapeOverlay)
+        && validLightOverlayOptions(config.lightOptions)
+        && validRedstoneOverlayOptions(config.redstoneOptions)
         && std::isfinite(config.guiStyle.widthRatio)
         && config.guiStyle.widthRatio >= 0.35f && config.guiStyle.widthRatio <= 1.0f
         && std::isfinite(config.guiStyle.heightRatio)
@@ -172,7 +203,9 @@ inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
         && validModifiers(config.accuratePlacementOptions.intoModifiers)
         && validModifiers(config.accuratePlacementOptions.reverseModifiers)
         && validFastClickOptions(config.fastRightClickOptions,64)
-        && validFastClickOptions(config.fastLeftClickOptions,8);
+        && validFastClickOptions(config.fastLeftClickOptions,8)
+        && config.fastBlockPlacementRemoteTicks >= 3
+        && config.fastBlockPlacementRemoteTicks <= 40;
 }
 
 inline Settings runtimeSettings(RuntimeConfig const& config, RenderMask available,
@@ -199,14 +232,18 @@ inline Settings runtimeSettings(RuntimeConfig const& config, RenderMask availabl
     result.autoTool = config.autoToolOptions;
     result.angleSnap = config.angleSnapOptions;
     result.toggleSneakSprint = config.toggleSneakSprintOptions;
-    result.itemScroller = config.itemScrollerOptions;
+    result.quickTradeEnableOnStart = config.quickTradeEnableOnStart;
+    result.beiItemCatalog = config.beiItemCatalog;
+    result.beiRecipeBrowser = config.beiRecipeBrowser;
+ result.commandKeys = config.commandKeys;
     result.effectTimer = config.informationOptions.effectTimer;
     result.debugScreen = config.informationOptions.debugScreen;
     result.enabled[static_cast<unsigned>(Feature::AutoTool)] = config.autoTool
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::AutoTool))) != 0;
     result.enabled[static_cast<unsigned>(Feature::EffectTimer)] = config.effectTimer
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::EffectTimer))) != 0;
-    result.enabled[static_cast<unsigned>(Feature::AngleSnap)] = config.angleSnap
+    result.enabled[static_cast<unsigned>(Feature::AngleSnap)] = experimentalRequestEffective(
+        config.experimentalFeaturesEnabled, config.angleSnap)
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::AngleSnap))) != 0;
     result.enabled[static_cast<unsigned>(Feature::ToggleSneakSprint)] = config.toggleSneakSprint
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::ToggleSneakSprint))) != 0;
@@ -237,20 +274,28 @@ inline Settings runtimeSettings(RuntimeConfig const& config, RenderMask availabl
     result.enabled[static_cast<unsigned>(Feature::FlexibleBlockPlacement)] = config.flexibleBlockPlacement
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::FlexibleBlockPlacement))) != 0;
     result.flexiblePlacement = config.flexiblePlacementOptions;
-    result.enabled[static_cast<unsigned>(Feature::AccurateBlockPlacement)] = config.accurateBlockPlacement
+    result.enabled[static_cast<unsigned>(Feature::AccurateBlockPlacement)] = experimentalRequestEffective(
+        config.experimentalFeaturesEnabled, config.accurateBlockPlacement)
         && (availableFeatureMask & featureRegistryBit(static_cast<unsigned>(Feature::AccurateBlockPlacement))) != 0;
     result.accuratePlacement = config.accuratePlacementOptions;
-    result.enabled[unsigned(Feature::FastRightClick)] = config.fastRightClick
+    result.enabled[unsigned(Feature::FastRightClick)] = experimentalRequestEffective(
+        config.experimentalFeaturesEnabled, config.fastRightClick)
         && (availableFeatureMask & featureRegistryBit(unsigned(Feature::FastRightClick))) != 0;
-    result.enabled[unsigned(Feature::FastLeftClick)] = config.fastLeftClick
+    result.enabled[unsigned(Feature::FastLeftClick)] = experimentalRequestEffective(
+        config.experimentalFeaturesEnabled, config.fastLeftClick)
         && (availableFeatureMask & featureRegistryBit(unsigned(Feature::FastLeftClick))) != 0;
-    result.fastBlockPlacement=config.fastBlockPlacement;
+    result.fastBlockPlacement = experimentalRequestEffective(
+        config.experimentalFeaturesEnabled, config.fastBlockPlacement);
+    result.fastBlockPlacementRemoteAuto=config.fastBlockPlacementRemoteAuto;
+ result.fastBlockPlacementRemoteTicks=config.fastBlockPlacementRemoteTicks;
+ result.pickBlockKey=config.pickBlockKey;result.pickBlockModifiers=config.pickBlockModifiers;
     result.fastRightClick=config.fastRightClickOptions;
     result.fastLeftClick=config.fastLeftClickOptions;
     result.hitboxOptions=config.hitboxOptions;
     result.enabled[static_cast<unsigned>(Feature::Hitbox)]=config.hitboxOptions.enabled;
     result.zoomOptions = config.zoomOptions;
     result.chunkBorder = config.chunkBorder;
+    result.shapeOverlay = config.shapeOverlay;
     result.lightOptions = config.lightOptions;
     result.redstoneOptions = config.redstoneOptions;
     result.shulkerOptions = config.shulkerOptions;

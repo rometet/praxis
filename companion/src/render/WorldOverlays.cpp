@@ -1,7 +1,10 @@
 #include "render/WorldOverlays.h"
 #include "core/Settings.h"
+#include "core/ShapeOverlayGeometry.h"
 #include "render/LightOverlay.h"
 #include "render/RedstoneOverlay.h"
+#include "render/TechnicalOverlays.h"
+#include "render/HeightmapOverlay.h"
 
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/gui/screens/ScreenContext.h"
@@ -30,6 +33,7 @@
 #include "mc/client/player/LocalPlayer.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,13 +44,26 @@ namespace {
 using TextureVariant = std::variant<std::monostate, mce::TexturePtr, mce::ClientTexture, mce::ServerTexture>;
 struct ChunkMesh {
     std::unique_ptr<mce::Mesh> mesh;
+    std::unique_ptr<mce::Mesh> fillMesh;
     ChunkBorderOptions options{};
+    ShapeOverlayOptions shapeOptions{};
     int centerX{}, centerY{}, centerZ{};
+    int shapeCenterX{}, shapeCenterY{}, shapeCenterZ{};
     unsigned long long generation{};
     bool initialized{};
 } chunkMesh;
+// Named-shape geometry is split into 16x16-block tile meshes. Fixed shapes are
+// rebuilt only when their own configuration changes, and far tiles are culled
+// at draw time instead of being one monolithic VBO.
+struct ShapeMeshPart {
+    int cellX{}, cellZ{};
+    std::unique_ptr<mce::Mesh> lines;
+    std::unique_ptr<mce::Mesh> fill;
+};
+std::vector<ShapeMeshPart> shapeParts;
 std::mutex chunkMeshMutex;
 std::unique_ptr<mce::MaterialPtr> chunkLineMaterial;
+std::unique_ptr<mce::MaterialPtr> chunkFillMaterial;
 std::unique_ptr<mce::MaterialPtr> hitboxMaterial;
 bool hitboxTransparent{};
 std::optional<mce::TexturePtr> cachedWhiteTexture;
@@ -74,6 +91,13 @@ OffscreenCaptureDescription const& emptyCapture() {
     return empty.get();
 }
 
+bool shapeFollowsPlayer(ShapeOverlayOptions const& options) {
+    if (!options.enabled) return false;
+    for (auto const& shape : options.shapes)
+        if (!shape.name.empty() && shape.enabled && shape.followPlayer) return true;
+    return options.legacySingleShape;
+}
+
 void setColor(Tessellator& tessellator, std::uint32_t color) {
     tessellator.color(
         static_cast<float>(color & 0xff) / 255.0f,
@@ -84,33 +108,102 @@ void setColor(Tessellator& tessellator, std::uint32_t color) {
 }
 
 void buildChunkMesh(BaseActorRenderContext& context, ChunkBorderOptions const& options,
-                    Vec3 const& position, unsigned long long generation) {
+                    ShapeOverlayOptions const& shapes, Vec3 const& position,
+                    unsigned long long generation) {
     chunkMesh.mesh.reset();
+    chunkMesh.fillMesh.reset();
+    shapeParts.clear();
     chunkMesh.options = options;
+    chunkMesh.shapeOptions = shapes;
     chunkMesh.centerX = chunkAt(position.x);
     chunkMesh.centerY = blockFloor(position.y);
     chunkMesh.centerZ = chunkAt(position.z);
+    chunkMesh.shapeCenterX = blockFloor(position.x);
+    chunkMesh.shapeCenterY = blockFloor(position.y);
+    chunkMesh.shapeCenterZ = blockFloor(position.z);
     chunkMesh.generation = generation;
     chunkMesh.initialized = true;
-    auto lines = makeChunkBorderLines(position.x, position.y, position.z, options);
-    if (lines.empty()) return;
+    auto lines = options.enabled
+        ? makeChunkBorderLines(position.x, position.y, position.z, options)
+        : std::vector<BorderLine>{};
+    auto shapeGeometry = makeShapeGeometry(position.x, position.y, position.z, shapes);
+    miniHudBlocks.store(static_cast<int>(shapeGeometry.blocks.size()), std::memory_order_relaxed);
+    miniHudFaces.store(static_cast<int>(shapeGeometry.faces), std::memory_order_relaxed);
+    miniHudRequestedFaces.store(static_cast<int>(shapeGeometry.requestedFaces), std::memory_order_relaxed);
+    miniHudTruncated.store(shapeGeometry.faceLimitReached, std::memory_order_relaxed);
+    miniHudBlockLimitReached.store(shapeGeometry.blockLimitReached, std::memory_order_relaxed);
+    if (lines.empty() && shapeGeometry.triangles.empty()
+        && shapeGeometry.lines.empty()) return;
     auto& tessellator = context.mScreenContext.tessellator;
-    tessellator.begin(
-        Tessellator::DebugContextCallback{},
-        mce::PrimitiveMode::LineList,
-        static_cast<int>(lines.size() * 2),
-        false
-    );
-    for (auto const& line : lines) {
-        setColor(tessellator, line.color);
-        tessellator.vertex(line.x0, line.y0, line.z0);
-        tessellator.vertex(line.x1, line.y1, line.z1);
+    if (!lines.empty()) {
+        tessellator.begin(
+            Tessellator::DebugContextCallback{},
+            mce::PrimitiveMode::LineList,
+            static_cast<int>(lines.size() * 2),
+            false
+        );
+        for (auto const& line : lines) {
+            setColor(tessellator, line.color);
+            tessellator.vertex(line.x0, line.y0, line.z0);
+            tessellator.vertex(line.x1, line.y1, line.z1);
+        }
+        chunkMesh.mesh = std::make_unique<mce::Mesh>(tessellator.end(
+            Tessellator::UploadMode::Buffered,
+            "PraxisChunkBordersLegacyLineList",
+            SupplementaryFieldAutoGenerationMode{0}
+        ));
     }
-    chunkMesh.mesh = std::make_unique<mce::Mesh>(tessellator.end(
-        Tessellator::UploadMode::Buffered,
-        "PraxisChunkBordersLegacyLineList",
-        SupplementaryFieldAutoGenerationMode{0}
-    ));
+    if (!shapeGeometry.triangles.empty() || !shapeGeometry.lines.empty()) {
+        struct Bucket {
+            std::vector<BorderLine> lines;
+            std::vector<ShapeTriangle> triangles;
+        };
+        std::map<std::pair<int, int>, Bucket> buckets;
+        for (auto const& line : shapeGeometry.lines) {
+            int const cx = blockFloor((line.x0 + line.x1) * 0.5f) >> 4;
+            int const cz = blockFloor((line.z0 + line.z1) * 0.5f) >> 4;
+            buckets[{cx, cz}].lines.push_back(line);
+        }
+        for (auto const& triangle : shapeGeometry.triangles) {
+            int const cx = blockFloor((triangle.ax + triangle.bx + triangle.cx) / 3.0f) >> 4;
+            int const cz = blockFloor((triangle.az + triangle.bz + triangle.cz) / 3.0f) >> 4;
+            buckets[{cx, cz}].triangles.push_back(triangle);
+        }
+        shapeParts.reserve(buckets.size());
+        for (auto& [cell, bucket] : buckets) {
+            ShapeMeshPart part;
+            part.cellX = cell.first;
+            part.cellZ = cell.second;
+            if (!bucket.lines.empty()) {
+                tessellator.begin(Tessellator::DebugContextCallback{}, mce::PrimitiveMode::LineList,
+                    static_cast<int>(bucket.lines.size() * 2), false);
+                for (auto const& line : bucket.lines) {
+                    setColor(tessellator, line.color);
+                    tessellator.vertex(line.x0, line.y0, line.z0);
+                    tessellator.vertex(line.x1, line.y1, line.z1);
+                }
+                auto mesh = std::make_unique<mce::Mesh>(tessellator.end(
+                    Tessellator::UploadMode::Buffered, "PraxisShapeTileLines",
+                    SupplementaryFieldAutoGenerationMode{0}));
+                if (mesh && mesh->isValid()) part.lines = std::move(mesh);
+            }
+            if (!bucket.triangles.empty()) {
+                tessellator.begin(Tessellator::DebugContextCallback{}, mce::PrimitiveMode::TriangleList,
+                    static_cast<int>(bucket.triangles.size() * 3), false);
+                for (auto const& triangle : bucket.triangles) {
+                    setColor(tessellator, triangle.color);
+                    tessellator.vertex(triangle.ax, triangle.ay, triangle.az);
+                    tessellator.vertex(triangle.bx, triangle.by, triangle.bz);
+                    tessellator.vertex(triangle.cx, triangle.cy, triangle.cz);
+                }
+                auto mesh = std::make_unique<mce::Mesh>(tessellator.end(
+                    Tessellator::UploadMode::Buffered, "PraxisShapeTileFill",
+                    SupplementaryFieldAutoGenerationMode{0}));
+                if (mesh && mesh->isValid()) part.fill = std::move(mesh);
+            }
+            if (part.lines || part.fill) shapeParts.push_back(std::move(part));
+        }
+    }
 }
 
 void renderHitboxes(BaseActorRenderContext& context) {
@@ -178,10 +271,14 @@ void renderWorldOverlays(BaseActorRenderContext& context, bool alphaLayer) {
     if(alphaLayer)renderHitboxes(context);
     renderLightOverlay(context, alphaLayer);
     renderRedstoneOverlay(context, alphaLayer);
+    renderTechnicalOverlays(context, alphaLayer);
+    renderHeightmapOverlay(context, alphaLayer);
     std::lock_guard lock(chunkMeshMutex);
     auto current = settings();
-    if (!current->chunkBorder.enabled) {
+    bool const shapeActive = current->shapeOverlay.enabled || current->shapeOverlay.blockGridEnabled;
+    if (!current->chunkBorder.enabled && !shapeActive) {
         chunkMesh.mesh.reset();
+        chunkMesh.fillMesh.reset();
         chunkMesh.initialized = false;
         return;
     }
@@ -190,17 +287,23 @@ void renderWorldOverlays(BaseActorRenderContext& context, bool alphaLayer) {
             mce::RenderMaterialGroup::common(),
             HashedString{"selection_box"}
         );
+    if (!chunkFillMaterial || !chunkFillMaterial->mRenderMaterialInfoPtr.get())
+        chunkFillMaterial = std::make_unique<mce::MaterialPtr>(
+            mce::RenderMaterialGroup::common(),
+            HashedString{"selection_overlay"}
+        );
     auto* levelRenderer = context.mClientInstance.getLevelRenderer();
     if (!levelRenderer) return;
     auto texture = whiteTexture(*levelRenderer);
     bool const backendReady = chunkLineMaterial && chunkLineMaterial->mRenderMaterialInfoPtr.get()
-        && !std::holds_alternative<std::monostate>(texture);
-    if (backendReady)
+        && !std::holds_alternative<std::monostate>(texture);    if (backendReady)
         availableFeatures.fetch_or(1u << static_cast<unsigned>(Feature::ChunkBorder), std::memory_order_acq_rel);
     else
         availableFeatures.fetch_and(~(1u << static_cast<unsigned>(Feature::ChunkBorder)), std::memory_order_acq_rel);
-    if (!current->on(Feature::ChunkBorder) || !featureAvailable(Feature::ChunkBorder)) {
+    if ((!current->on(Feature::ChunkBorder) && !shapeActive)) {
         chunkMesh.mesh.reset();
+        chunkMesh.fillMesh.reset();
+        shapeParts.clear();
         chunkMesh.initialized = false;
         return;
     }
@@ -210,32 +313,64 @@ void renderWorldOverlays(BaseActorRenderContext& context, bool alphaLayer) {
     Vec3 const position = player->getPosition();
     auto const generation = worldGeneration.load(std::memory_order_acquire);
     if (!alphaLayer) {
+        bool const follow = shapeFollowsPlayer(current->shapeOverlay);
         if (!chunkMesh.initialized || chunkMesh.options != current->chunkBorder
+            || chunkMesh.shapeOptions != current->shapeOverlay
             || chunkMesh.centerX != chunkAt(position.x)
             || chunkMesh.centerY != blockFloor(position.y)
             || chunkMesh.centerZ != chunkAt(position.z)
+            || (follow && (chunkMesh.shapeCenterX != blockFloor(position.x)
+                || chunkMesh.shapeCenterY != blockFloor(position.y)
+                || chunkMesh.shapeCenterZ != blockFloor(position.z)))
             || chunkMesh.generation != generation)
-            buildChunkMesh(context, current->chunkBorder, position, generation);
+            buildChunkMesh(context, current->chunkBorder, current->shapeOverlay, position, generation);
         return;
     }
-    if (!chunkMesh.mesh || !chunkMesh.mesh->isValid()) return;
+    if (!chunkMesh.mesh || !chunkMesh.mesh->isValid()) {
+        if (shapeParts.empty()) return;
+    }
     Vec3 const camera = impl->mCameraPosition.get();
     auto matrix = context.mScreenContext.camera.worldMatrixStack.get().push(false);
     matrix.mat->translate(-camera.x, -camera.y, -camera.z);
-    chunkMesh.mesh->renderMesh(
-        context.mScreenContext, *chunkLineMaterial, texture, 0,
-        chunkMesh.mesh->mVertexCount.get().value_or(0u), emptyCapture(), nullptr
-    );
+    if (chunkMesh.mesh && chunkMesh.mesh->isValid()) {
+        chunkMesh.mesh->renderMesh(
+            context.mScreenContext, *chunkLineMaterial, texture, 0,
+            chunkMesh.mesh->mVertexCount.get().value_or(0u), emptyCapture(), nullptr
+        );
+    }
+    // Tile-level visible-range culling: shape tiles farther than 2048 blocks
+    // from the camera are skipped, and each tile owns its own mesh.
+    constexpr float cullDistance = 2048.0f;
+    for (auto const& part : shapeParts) {
+        float const centerX = static_cast<float>(part.cellX * 16 + 8);
+        float const centerZ = static_cast<float>(part.cellZ * 16 + 8);
+        float const dx = centerX - camera.x;
+        float const dz = centerZ - camera.z;
+        if (dx * dx + dz * dz > cullDistance * cullDistance) continue;
+        if (part.fill && part.fill->isValid()
+            && chunkFillMaterial && chunkFillMaterial->mRenderMaterialInfoPtr.get()) {
+            part.fill->renderMesh(context.mScreenContext, *chunkFillMaterial, texture, 0,
+                part.fill->mVertexCount.get().value_or(0u), emptyCapture(), nullptr);
+        }
+        if (part.lines && part.lines->isValid())
+            part.lines->renderMesh(context.mScreenContext, *chunkLineMaterial, texture, 0,
+                part.lines->mVertexCount.get().value_or(0u), emptyCapture(), nullptr);
+    }
 }
 
 void clearWorldOverlays() noexcept {
     clearLightOverlay();
     clearRedstoneOverlay();
+    clearTechnicalOverlays();
+    clearHeightmapOverlay();
     std::lock_guard lock(chunkMeshMutex);
     chunkMesh.mesh.reset();
+    chunkMesh.fillMesh.reset();
+    shapeParts.clear();
     chunkMesh.initialized = false;
     cachedWhiteTexture.reset();
     chunkLineMaterial.reset();
+    chunkFillMaterial.reset();
     hitboxMaterial.reset();
 }
 } // namespace praxis::companion

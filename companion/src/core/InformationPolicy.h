@@ -26,6 +26,28 @@ struct InformationOptions {
     DebugScreenOptions debugScreen{};
     bool infoHud{};
     bool durabilityHud{};
+    // Crosshair block line (JADE/WAILA-style). One FLAT scalar so the pinned
+    // serializer round-trips it; default off because it is opt-in like the rest
+    // of the overlay set and because Insight may own the block panel.
+    bool blockInfoHud{};
+    // Crosshair information presentation. All values are read from the live SDK
+    // objects; unavailable fields are omitted instead of guessed.
+    bool blockInfoShowDisplayName{true};
+    // Java Jade treats raw block properties as opt-in debug information.
+    bool blockInfoShowStates{};
+    bool blockInfoShowDistance{true};
+    bool blockInfoShowHealth{true};
+    bool blockInfoEntities{true};
+    int blockInfoMaxParts{4};
+    // Upstream Jade hides the registry id by default; it is long and mostly
+    // useful for pack authors, so it is an explicit option here as well.
+    bool blockInfoShowId{};
+    // Jade-style top-centre panel: compact scale and optional offset from the
+    // top-centre anchor. The actual item/block icon is drawn natively.
+    bool blockInfoShowIcon{true};
+    float blockInfoScale{1.0f};
+    float blockInfoOffsetX{};
+    float blockInfoOffsetY{};
     bool bundlePreview{};
     bool durabilityInformation{};
     bool advancedTooltips{};
@@ -55,7 +77,11 @@ inline bool validInformationOptions(InformationOptions const& o) noexcept {
         &&o.durabilityX>=0&&o.durabilityY>=0&&o.durabilityX<=16384&&o.durabilityY<=16384
         &&std::isfinite(o.scale)&&o.scale>=0.5f&&o.scale<=3.0f
         &&std::isfinite(o.bundleScale)&&o.bundleScale>=0.75f&&o.bundleScale<=2.0f
-        &&o.durabilityMode>=0&&o.durabilityMode<=2;
+        &&o.durabilityMode>=0&&o.durabilityMode<=2
+        &&o.blockInfoMaxParts>=1&&o.blockInfoMaxParts<=6
+        &&std::isfinite(o.blockInfoScale)&&o.blockInfoScale>=0.5f&&o.blockInfoScale<=2.5f
+        &&std::isfinite(o.blockInfoOffsetX)&&o.blockInfoOffsetX>=-4096&&o.blockInfoOffsetX<=4096
+        &&std::isfinite(o.blockInfoOffsetY)&&o.blockInfoOffsetY>=-4096&&o.blockInfoOffsetY<=4096;
 }
 struct DurabilityValue {
     std::string name;
