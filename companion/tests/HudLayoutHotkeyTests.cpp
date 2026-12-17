@@ -40,6 +40,12 @@ int main() {
         check(!validRuntimeConfig(config),"engine-reserved F11 rejected for the FastBlockPlacement toggle");
         config.fastBlockPlacementToggleKey=0;config.fastBlockPlacementToggleModifiers=8;
         check(validRuntimeConfig(config),"unbound standalone toggles stay valid");
+        {HudRect original{200,6,200,30};HudTransform t{true,-12,-15,1,8};
+         auto box=placeTabTps(original,t,800,600);
+         check(box.x==588&&box.y==555,"TabTPS uses bottom-right anchor");
+         moveHud(t,{40,50,200,30},800,600);box=placeTabTps(original,t,800,600);
+         check(box.x==40&&box.y==50,"TabTPS drag roundtrip");
+         check(placeTabTps(original,{},800,600).y==6,"automatic TabTPS position stays intact");}
         config.informationOptions.hudLayouts.panels[3]={true,32,-12,1.4f,8};
         check(validRuntimeConfig(config),"profile owns valid custom layout");
         config.informationOptions.hudLayouts={};check(!config.informationOptions.hudLayouts.panels[3].custom,"reset restores legacy placement");

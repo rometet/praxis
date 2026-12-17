@@ -32,7 +32,7 @@ void clearLegacyUiFontMeasurement() noexcept;
 // borrowed frame, then restore all host state before returning the callback.
 class LegacyUiScope {
 public:
-    LegacyUiScope();
+    explicit LegacyUiScope(float fontSize = 18.0f);
     ~LegacyUiScope();
     LegacyUiScope(LegacyUiScope const&) = delete;
     LegacyUiScope& operator=(LegacyUiScope const&) = delete;

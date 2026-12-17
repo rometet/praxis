@@ -41,6 +41,7 @@ inline constexpr std::uint32_t ownedFeatureSlotMask=[]() constexpr {
     return mask;
 }();
 struct Settings {
+ bool legacyPlayScreen{};
  HitboxOptions hitboxOptions{};
  RenderMask renderMask{};
  std::array<bool,featureCount> enabled{};

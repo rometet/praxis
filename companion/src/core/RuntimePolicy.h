@@ -42,6 +42,8 @@ struct GuiStyleOptions {
     float roundingSmoothness = 5.0f;
     float outlineSize = 1.0f;
     int fontFamily = 0;
+    float fontSize = 18.0f;
+    bool legacyPlayScreen = false;
 
     bool operator==(GuiStyleOptions const&) const = default;
 };
@@ -190,6 +192,8 @@ inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
         && std::isfinite(config.guiStyle.outlineSize)
         && config.guiStyle.outlineSize >= 0.0f && config.guiStyle.outlineSize <= 6.0f
         && config.guiStyle.fontFamily >= 0 && config.guiStyle.fontFamily <= 2
+        && std::isfinite(config.guiStyle.fontSize)
+        && config.guiStyle.fontSize >= 12.0f && config.guiStyle.fontSize <= 24.0f
         // All 32 persisted favorite bits are representable; only owned bits have UI actions.
         && validShulkerPreviewOptions(config.shulkerOptions)
         && validFlexibleKey(config.flexiblePlacementOptions.rotationKey)
@@ -211,6 +215,7 @@ inline bool validRuntimeConfig(RuntimeConfig const& config) noexcept {
 inline Settings runtimeSettings(RuntimeConfig const& config, RenderMask available,
                                 unsigned availableFeatureMask = 0) noexcept {
     Settings result;
+    result.legacyPlayScreen = config.guiStyle.legacyPlayScreen;
     result.enabled[static_cast<unsigned>(Feature::NoRender)] = config.noRender.enabled;
     result.enabled[static_cast<unsigned>(Feature::Fullbright)] = config.fullbright;
     result.enabled[static_cast<unsigned>(Feature::Zoom)] = config.zoom;

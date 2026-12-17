@@ -172,12 +172,12 @@ bool sharedLegacyUiFontReady(void* context) noexcept {
         && ImGui::GetIO().Fonts == sharedAtlas;
 }
 
-LegacyUiScope::LegacyUiScope()
+LegacyUiScope::LegacyUiScope(float fontSize)
     : savedStyle_(ImGui::GetStyle()), savedFontGlobalScale_(ImGui::GetIO().FontGlobalScale) {
     ImGuiStyle praxisStyle{};
     ImGui::StyleColorsDark(&praxisStyle);
     ImGui::GetStyle() = praxisStyle;
-    ImGui::GetIO().FontGlobalScale = 1.0f;
+    ImGui::GetIO().FontGlobalScale = std::isfinite(fontSize) ? std::clamp(fontSize, 12.0f, 24.0f) / 18.0f : 1.0f;
     ImGui::PushFont(sharedLegacyUiFontReady(ImGui::GetCurrentContext())
                        ? sharedFont : ImGui::GetIO().FontDefault);
 }

@@ -159,7 +159,7 @@ TextGeometry drawColoredLine(ImDrawList* draw, ImVec2 center, float y,
                              float scale, ImGuiViewport const& view) {
     if(line.empty())return {};
     auto* font=ImGui::GetFont();
-    float fontSize=ImGui::GetFontSize()*std::clamp(scale,.65f,2.0f);
+    float fontSize=ImGui::GetFontSize()*std::clamp(scale,.325f,6.0f);
     if(!font || !(fontSize>0.f) || !(font->FontSize>0.f))return {};
     auto measure=[&](float size){
         float advance=0.f;
@@ -198,11 +198,12 @@ TextGeometry drawColoredLine(ImDrawList* draw, ImVec2 center, float y,
 float telemetryLineHeight(float scale) {
     auto* font=ImGui::GetFont();
     if(!font||!(font->FontSize>0.f))return 0.f;
-    return ImGui::GetFontSize()*std::clamp(scale,.65f,2.f)+3.f;
+    return ImGui::GetFontSize()*std::clamp(scale,.325f,6.f)+3.f;
 }
 void displayWindow(char const* key,ImVec2 anchor,float y,
     std::vector<v2::Colored> const& header,
     std::vector<v2::Colored> const& footer,float opacity,float scale,
+    HudTransform const& transform,
     bool boss=false,v2::Snapshot const* sample=nullptr,
     v2::Fill fill=v2::Fill::Mspt,int segments=20) {
     (void)key;
@@ -210,13 +211,38 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
     auto* viewport=ImGui::GetMainViewport();
     if(!viewport || !(viewport->Size.x>0.f&&viewport->Size.y>0.f))return;
     auto* draw=ImGui::GetForegroundDrawList();
-    auto const center=ImVec2{viewport->Pos.x+viewport->Size.x*anchor.x,0.f};
+    auto center=ImVec2{viewport->Pos.x+viewport->Size.x*anchor.x,0.f};
     // The boss bar Y comes from topHudStack, which has already proved that the
     // text + bar fit below Jade. Clamping it again here could silently move it
     // back over the Jade panel on a compact viewport.
     float const requestedY=boss ? std::max(0.f,y)
         : std::clamp(y,6.f,std::max(6.f,viewport->Size.y-24.f));
     float currentY=viewport->Pos.y+requestedY;
+    if(transform.custom&&validHudTransform(transform)){
+        scale*=transform.scale;
+        auto* font=ImGui::GetFont();
+        if(!font||!(font->FontSize>0.f))return;
+        float const pixelSize=ImGui::GetFontSize()*std::clamp(scale,.325f,6.f);
+        float const limit=std::max(32.f,viewport->Size.x-24.f);
+        auto measure=[&](std::vector<v2::Colored> const& line){
+            TextGeometry result{};
+            if(line.empty())return result;
+            for(auto const& ch:line)result.width+=font->GetCharAdvance(static_cast<unsigned char>(ch.c))*pixelSize/font->FontSize;
+            result.height=pixelSize*(result.width>limit?limit/result.width:1.f)+3.f;
+            result.width=std::min(result.width,limit);
+            return result;
+        };
+        auto h=measure(header),f=measure(footer);
+        float width=std::max(h.width,f.width);
+        if(boss)width=std::min(std::max(190.f,width),limit);
+        float height=h.height+f.height+(boss?10.f:0.f);
+        auto box=placeTabTps({viewport->Size.x*anchor.x-width*.5f,requestedY,width,height},
+                             transform,viewport->Size.x,viewport->Size.y);
+        // Keep the same 12px horizontal and 4px bottom safety margins as the draw pass.
+        float x=std::clamp(box.x,12.f,std::max(12.f,viewport->Size.x-12.f-box.width));
+        center.x=viewport->Pos.x+x+box.width*.5f;
+        currentY=viewport->Pos.y+std::clamp(box.y,0.f,std::max(0.f,viewport->Size.y-height-4.f));
+    }
     float lineWidth=0.f;
     if(!header.empty()){
         auto g=drawColoredLine(draw,center,currentY,header,scale,*viewport);
@@ -288,6 +314,7 @@ void drawTabHud(void* ctx) noexcept {
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx));
     try{
         const auto cfg=snapshotSettings();
+        auto const layouts=informationOptions()->hudLayouts.tabTps;
         auto sample=telemetryView(GetTickCount64());
         v2::Snapshot unknown{};
         auto const& view=sample?*sample:unknown;
@@ -303,7 +330,7 @@ void drawTabHud(void* ctx) noexcept {
                 const float y=cfg.tabYOffset
                     +(cfg.customOverlayNoPlayerList?0.f:365.f);
                 displayWindow("TabTPS List##tabtps", {.5f,0.f},y,
-                    head,foot,0.f,cfg.fontScale);
+                    head,foot,0.f,cfg.fontScale,layouts[0]);
             }
         }
         if(cfg.actionbarEnabled){
@@ -320,7 +347,7 @@ void drawTabHud(void* ctx) noexcept {
                 // Native hotbar/health usually occupy the bottom ~130 px.
                 // Place Java-like action text ABOVE them, never over slots.
                 displayWindow("Action Bar##tabtps", {.5f,0.f},
-                    std::max(20.f,height-215.f),{},list,0.f,cfg.fontScale);
+                    std::max(20.f,height-215.f),{},list,0.f,cfg.fontScale,layouts[1]);
             }
         }
         // The native player list uses the same top-center area as the
@@ -344,9 +371,9 @@ void drawTabHud(void* ctx) noexcept {
             float const bossHeight=lineHeight>0.f?lineHeight+10.f:0.f;
             auto const stack=topHudStack(height,jadeVisible,jade.y,
                 jade.y+jade.height,bossHeight);
-            if(stack.tabBossVisible)
+            if(layouts[2].custom||stack.tabBossVisible)
                 displayWindow("Boss Bar##tabtps", {.5f,0.f},stack.tabBossY,
-                    {},list,0.f,cfg.fontScale,true,sample?&*sample:nullptr,
+                    {},list,0.f,cfg.fontScale,layouts[2],true,sample?&*sample:nullptr,
                     cfg.fill,cfg.notches);
         }
     }catch(...){}

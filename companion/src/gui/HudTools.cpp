@@ -530,15 +530,15 @@ int hudLayoutTestSelectedTarget{-1};
 #endif
 void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     OptionalLholo host;static HudLayoutOptions draft;static bool initialized{};static int selected{};
-    static std::array<HudControlLayoutV1,2> foreign{};static bool foreignReady{},dirty{};static std::string saveStatus;
-    auto refresh=[&]{draft=c.informationOptions.hudLayouts;initialized=true;dirty=false;saveStatus.clear();foreignReady=host.ready();
+    static std::array<HudControlLayoutV1,2> foreign{};static bool foreignReady{},dirty{},foreignDirty{};static std::string saveStatus;
+    auto refresh=[&]{draft=c.informationOptions.hudLayouts;initialized=true;dirty=false;foreignDirty=false;saveStatus.clear();foreignReady=host.ready();
         for(unsigned i=0;i<2;++i){foreign[i]={};foreign[i].size=sizeof(foreign[i]);if(foreignReady&&!host.api.read_layout(i,&foreign[i]))foreignReady=false;}};
-    if(!initialized||(!dirty&&draft!=c.informationOptions.hudLayouts))refresh();
+    if(!initialized||(!dirty&&(draft!=c.informationOptions.hudLayouts||foreignReady!=host.ready())))refresh();
     // Explicit navigation from a HUD detail page chooses its exact panel.
     // Never discard a dirty draft merely to switch targets or reconnect LHolo.
-    if(requestedTarget>=6&&!foreignReady&&!dirty)refresh();
+    if(requestedTarget>=6&&requestedTarget<8&&!foreignReady&&!dirty)refresh();
     if(requestedTarget>=0){
-        if(requestedTarget<(foreignReady?8:6))selected=requestedTarget;
+        if(tabTpsLayoutTarget(requestedTarget)||requestedTarget<(foreignReady?8:6))selected=requestedTarget;
         else saveStatus="指定されたLHolo HUDに接続できません。既存の下書きは保持されています。";
     }
     ImGui::TextUnformatted("HUD配置");
@@ -546,26 +546,35 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     if(ImGui::Button("読込み"))refresh();ImGui::SameLine();
     if(ImGui::Button("保存")){
         bool accepted=true;
-        if(foreignReady){if(!host.ready())accepted=false;else for(auto const& value:foreign)if(!host.api.write_layout(&value,0))accepted=false;}
-        if(accepted){c.informationOptions.hudLayouts=draft;changed=true;dirty=false;saveStatus="配置を保存しました。Praxisの配置は現在の設定と保存設定に含まれます。";}
+        if(foreignDirty){if(!host.ready())accepted=false;else for(auto const& value:foreign)if(!host.api.write_layout(&value,0))accepted=false;}
+        if(accepted){c.informationOptions.hudLayouts=draft;changed=true;dirty=false;foreignDirty=false;saveStatus="配置を保存しました。Praxisの配置は現在の設定と保存設定に含まれます。";}
         else saveStatus="LHoloの配置を保存できませんでした。「読込み」後に再試行してください。Praxisの下書きは未保存です。";
     }ImGui::SameLine();
-    if(ImGui::Button("全体を初期化")){draft.panels={};draft.effects={};for(auto& value:foreign){value.custom=0;value.scale=1;value.x=value.y=0;value.anchor=0;}dirty=true;}
+    if(ImGui::Button("全体を初期化")){draft.panels={};draft.effects={};draft.tabTps={};for(auto& value:foreign){value.custom=0;value.scale=1;value.x=value.y=0;value.anchor=0;}foreignDirty=foreignReady;dirty=true;}
     if(dirty)ImGui::TextDisabled("未保存の編集があります");
     if(!saveStatus.empty())ImGui::TextWrapped("%s",saveStatus.c_str());
-    unsigned count=foreignReady?8:6;
+    std::vector<unsigned> targets{0,1,2,3,4,5,8,9,10};
+    if(foreignReady){targets.push_back(6);targets.push_back(7);}
+    auto const count=static_cast<unsigned>(targets.size());
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
     hudLayoutTestTargetCount=count;
 #endif
-    auto localName=[](unsigned i){return i==5?hudDisplayNames[6]:hudDisplayNames[i];};
+    auto localName=[](unsigned i)->char const*{
+        if(tabTpsLayoutTarget(int(i)))return std::array{"TabTPS / Tab","TabTPS / Action Bar","TabTPS / Boss Bar"}[i-8];
+        if(i==6)return "LHolo 設計図";
+        if(i==7)return "LHolo 材料";
+        return i==5?hudDisplayNames[6]:hudDisplayNames[i];};
+    auto isForeign=[](unsigned i){return i==6||i==7;};
+    auto hasTarget=[&](int i){return i>=0&&std::find(targets.begin(),targets.end(),unsigned(i))!=targets.end();};
     auto localTransform=[](HudLayoutOptions const& d,unsigned i)->HudTransform{
-        return i<5?d.panels[i]:i==5?d.effects:HudTransform{};};
-    if(selected>=int(count))selected=0;
-    if(ImGui::BeginCombo("対象HUD",selected>=6?(selected==6?"LHolo 設計図":"LHolo 材料"):localName(static_cast<unsigned>(selected)))){
-        for(unsigned i=0;i<count;++i)if(ImGui::Selectable(i<6?localName(i):i==6?"LHolo 設計図":"LHolo 材料",selected==int(i)))selected=i;
+        return i<5?d.panels[i]:i==5?d.effects:tabTpsLayoutTarget(int(i))?d.tabTps[i-8]:HudTransform{};};
+    if(!hasTarget(selected))selected=0;
+    ImGui::SetNextItemWidth(std::max(1.f,ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize("対象HUD").x-ImGui::GetStyle().ItemInnerSpacing.x));
+    if(ImGui::BeginCombo("対象HUD",localName(unsigned(selected)))){
+        for(unsigned i:targets)if(ImGui::Selectable(localName(i),selected==int(i)))selected=i;
         ImGui::EndCombo();
     }
-    if(selected>=int(count))selected=0;
+    if(!hasTarget(selected))selected=0;
 
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
     hudLayoutTestSelectedTarget=selected;
@@ -574,36 +583,45 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     auto display=ImGui::GetIO().DisplaySize;float cw=std::max(100.f,ImGui::GetContentRegionAvail().x),ch=std::max(80.f,std::min(360.f,ImGui::GetContentRegionAvail().y));
     float ratio=std::min(cw/std::max(1.f,display.x),ch/std::max(1.f,display.y));
     auto start=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();draw->AddRectFilled(start,{start.x+display.x*ratio,start.y+display.y*ratio},IM_COL32(25,28,33,255));
-    auto const& o=c.informationOptions;std::array<HudRect,8> defaults{{{o.x,o.y,260*o.scale,150*o.scale},{o.durabilityX,o.durabilityY,316*o.scale,268*o.scale},
+    auto const& o=c.informationOptions;std::array<HudRect,11> defaults{{{o.x,o.y,260*o.scale,150*o.scale},{o.durabilityX,o.durabilityY,316*o.scale,268*o.scale},
         {o.playerHud.offhandX,o.playerHud.offhandY,244*o.playerHud.offhandScale,64*o.playerHud.offhandScale},{o.playerHud.foodX,o.playerHud.foodY,250*o.playerHud.foodScale,85*o.playerHud.foodScale},
         {10,300,240,125},{o.effectTimer.x,o.effectTimer.y,220,80},
-        {12,display.y-180,330,168},{display.x-330,display.y-180,318,168}}};
-    for(unsigned i=0;i<count;++i){
-        HudTransform t=i<6?localTransform(draft,i):HudTransform{foreign[i-6].custom!=0,foreign[i-6].x,foreign[i-6].y,foreign[i-6].scale,int(foreign[i-6].anchor)};
+        {12,display.y-180,330,168},{display.x-330,display.y-180,318,168},
+        {display.x*.5f-125.f,387.f,250.f,52.f},
+        {display.x*.5f-125.f,std::max(20.f,display.y-215.f),250.f,26.f},
+        {display.x*.5f-125.f,6.f,250.f,36.f}}};
+    // Overlapping preview panels must still let the selected target receive the drag.
+    auto selectedIt=std::find(targets.begin(),targets.end(),unsigned(selected));
+    if(selectedIt!=targets.end())std::rotate(targets.begin(),selectedIt,selectedIt+1);
+    ImVec2 selectedMin{},selectedMax{};bool selectedBox{};
+    for(unsigned i:targets){
+        HudTransform t=!isForeign(i)?localTransform(draft,i):HudTransform{foreign[i-6].custom!=0,foreign[i-6].x,foreign[i-6].y,foreign[i-6].scale,int(foreign[i-6].anchor)};
         auto box=defaults[i];if(t.custom){
             float legacyScale=i<2?o.scale:i==2?o.playerHud.offhandScale:i==3?o.playerHud.foodScale:i==5?o.effectTimer.scale:1.f;
             box.width*=t.scale/legacyScale;box.height*=t.scale/legacyScale;
         }
         box=transformHud(box,t,display.x,display.y);box=placeHud(box,display.x,display.y,{});
         ImVec2 a{start.x+box.x*ratio,start.y+box.y*ratio},z{a.x+box.width*ratio,a.y+box.height*ratio};
+        if(i==unsigned(selected)){selectedMin=a;selectedMax=z;selectedBox=true;}
         draw->AddRectFilled(a,z,i==unsigned(selected)?IM_COL32(110,65,76,220):IM_COL32(50,65,76,180));draw->AddRect(a,z,IM_COL32(180,180,195,255));
         auto saved=ImGui::GetCursorPos();ImGui::SetCursorScreenPos(a);ImGui::PushID(i);
         ImGui::InvisibleButton("##panel",{std::max(5.f,z.x-a.x),std::max(5.f,z.y-a.y)});
-        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s / 左ドラッグで移動",i<6?localName(i):i==6?"LHolo 設計図":"LHolo 材料");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("%s / 左ドラッグで移動",localName(i));
         if(ImGui::IsItemClicked())selected=i;
         if(ImGui::IsItemActive()&&ImGui::IsMouseDragging(0)){box.x+=ImGui::GetIO().MouseDelta.x/ratio;box.y+=ImGui::GetIO().MouseDelta.y/ratio;moveHud(t,box,display.x,display.y);
-            if(i<5)draft.panels[i]=t;else if(i==5)draft.effects=t;else {foreign[i-6].custom=1;foreign[i-6].x=t.x;foreign[i-6].y=t.y;foreign[i-6].anchor=t.anchor;}dirty=true;}
+            if(i<5)draft.panels[i]=t;else if(i==5)draft.effects=t;else if(tabTpsLayoutTarget(int(i)))draft.tabTps[i-8]=t;else {foreign[i-6].custom=1;foreign[i-6].x=t.x;foreign[i-6].y=t.y;foreign[i-6].anchor=t.anchor;foreignDirty=true;}dirty=true;}
         ImGui::PopID();ImGui::SetCursorPos(saved);
-        char const* labels[]{"情報","装備","左手","満腹","チャンク","状態効果","設計図","材料"};
+        char const* labels[]{"情報","装備","左手","満腹","チャンク","状態効果","設計図","材料","TabTPS Tab","TabTPS Action","TabTPS Boss"};
         ImVec4 clip{a.x+1,a.y+1,z.x-1,z.y-1};
         draw->AddText(ImGui::GetFont(),std::clamp(ImGui::GetFontSize()*ratio,8.f,12.f),{a.x+2,a.y+2},IM_COL32_WHITE,labels[i],nullptr,0,&clip);
     }
+    if(selectedBox)draw->AddRect(selectedMin,selectedMax,IM_COL32(255,160,170,255),0.f,0,2.f);
     ImGui::Dummy({display.x*ratio,display.y*ratio});
     ImGui::SeparatorText("選択したHUDの位置・倍率");
-    ImGui::TextWrapped("%s",selected<6?localName(static_cast<unsigned>(selected)):selected==6?"LHolo 設計図":"LHolo 材料");
+    ImGui::TextWrapped("%s",localName(unsigned(selected)));
     // A preview click can change selected in this very frame, including crossing
     // the local/foreign boundary. Derive ownership AFTER the preview too.
-    bool const editingForeign=selected>=6;
+    bool const editingForeign=isForeign(unsigned(selected));
     HudTransform transform=editingForeign?HudTransform{foreign[selected-6].custom!=0,foreign[selected-6].x,foreign[selected-6].y,foreign[selected-6].scale,int(foreign[selected-6].anchor)}
         :localTransform(draft,static_cast<unsigned>(selected));
     bool edited=false;edited|=ImGui::Checkbox("位置を指定",&transform.custom);
@@ -615,7 +633,8 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     if(edited){if(validHudTransform(transform)){
         if(!editingForeign&&selected<5)draft.panels[selected]=transform;
         else if(!editingForeign&&selected==5)draft.effects=transform;
-        else {auto& value=foreign[selected-6];value.custom=transform.custom;value.x=transform.x;value.y=transform.y;value.scale=transform.scale;value.anchor=transform.anchor;}
+        else if(tabTpsLayoutTarget(selected))draft.tabTps[selected-8]=transform;
+        else {auto& value=foreign[selected-6];value.custom=transform.custom;value.x=transform.x;value.y=transform.y;value.scale=transform.scale;value.anchor=transform.anchor;foreignDirty=true;}
         dirty=true;}}
     if(!foreignReady)disabledTextWrapped("LHoloの配置連携は未準備です。Praxisの配置は編集できます。");
 }

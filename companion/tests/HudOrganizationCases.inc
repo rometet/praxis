@@ -6,6 +6,7 @@ void testHudOrganization() {
     io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
     testConfig={};testConfig.inventoryHud=true;testConfig.keybinds.resize(32);testConfig.keybindModifiers.resize(32,8);
     testConfig.keybinds[23]='I';testConfig.keybindModifiers[23]=4;testConfig.keybinds[31]='Z';
+    testConfig.informationOptions.hudLayouts.tabTps[2]={true,44,55,1.5f,8};
     auto retiredLayout=HudTransform{true,77,23,2,8};testConfig.informationOptions.hudLayouts.inventory=retiredLayout;
     check(configureLegacyUiFont(LegacyUiFontFamily::CorporateLogo,18.f),"HUD test uses the product Japanese18px font");
     unsigned char* pixels{};int width{},height{};io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
@@ -59,14 +60,15 @@ void testHudOrganization() {
     check(hudSettingsTestSections.size()==1&&hudSettingsTestSections.front()=="設計図・材料HUD / HUD配置","English Materials alias finds the foreign HUD route");
     key(ImGuiKey_Escape);ImGui::FocusWindow(content);ImGui::SetFocusID(content->GetID("HUD配置を開く"),content);key(ImGuiKey_Enter);
     check(legacyGuiState.selected==-9,"actual HUD page button opens the product layout editor");
-    navigationFrame(context);check(hudLayoutTestTargetCount==6,"layout editor omits retired inventory and retains six local panels");
+    navigationFrame(context);check(hudLayoutTestTargetCount==9,"layout editor includes three TabTPS targets without LHolo");
     saveRender("praxis-ui-hud-layout-640.ppm",ImGui::GetDrawData(),640,480);
     content=activeWindow(context,"##praxis_content");ImGui::FocusWindow(content);ImGui::SetFocusID(content->GetID("全体を初期化"),content);key(ImGuiKey_Enter);
     ImGui::SetFocusID(content->GetID("保存"),content);key(ImGuiKey_Enter);
+    check(!testConfig.informationOptions.hudLayouts.tabTps[2].custom,"layout reset and save resets TabTPS");
     check(testConfig.informationOptions.hudLayouts.inventory==retiredLayout,"layout reset/save preserves the retired stored transform");
     unifiedHotkeyTestApi={sizeof(HudControlApiV1),1,usabilityForeignCount,usabilityForeignRead,usabilityForeignWrite,usabilityForeignReadLayout,usabilityForeignWriteLayout};
     ImGui::SetFocusID(content->GetID("読込み"),content);key(ImGuiKey_Enter);
-    navigationFrame(context);check(hudLayoutTestTargetCount==8,"connected Schematic and Materials layout targets remain available");
+    navigationFrame(context);check(hudLayoutTestTargetCount==11,"connected Schematic and Materials layout targets remain available");
     // The actual selected HUD detail must route into the specific layout panel,
     // not the last panel edited. Search state survives this round trip.
     legacyGuiState.selected=-8;for(int i=0;i<3;++i)navigationFrame(context);
@@ -81,6 +83,17 @@ void testHudOrganization() {
     navigationFrame(context);navigationFrame(context);
     check(legacyGuiState.selected==-9&&hudLayoutTestSelectedTarget==6,"Schematic detail opens the exact foreign layout panel");
     unifiedHotkeyTestApi={};navigationFrame(context);
+    hudLayoutTargetRequest=10;navigationFrame(context);
+    check(hudLayoutTestSelectedTarget==10,"Boss Bar route works without LHolo");
+    hudLayoutTargetRequest=8;navigationFrame(context);
+    check(hudLayoutTestSelectedTarget==8,"Tab route works without LHolo");
+    hudLayoutTargetRequest=9;navigationFrame(context);
+    check(hudLayoutTestSelectedTarget==9&&hudLayoutTestTargetCount==9,"Action Bar route works without LHolo");
+    content=activeWindow(context,"##praxis_content");ImGui::FocusWindow(content);
+    ImGui::ActivateItemByID(content->GetID("位置を指定"));navigationFrame(context);
+    ImGui::ActivateItemByID(content->GetID("保存"));navigationFrame(context);navigationFrame(context);
+    check(testConfig.informationOptions.hudLayouts.tabTps[1].custom,"Action Bar custom transform saved via editor without LHolo");
+    check(!testConfig.informationOptions.hudLayouts.tabTps[0].custom&&!testConfig.informationOptions.hudLayouts.tabTps[2].custom,"TabTPS placements independent");
     legacyGuiState.selected=-4;navigationFrame(context);
     for(auto const& row:unifiedHotkeyUiProbes)check(row.group!=0||row.id!=23,"actual key assignment page excludes retired23");
     check(testConfig.inventoryHud&&testConfig.keybinds[23]=='I'&&testConfig.keybindModifiers[23]==4&&testConfig.keybinds[31]=='Z',

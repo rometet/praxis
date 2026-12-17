@@ -1,4 +1,5 @@
 #include "runtime/Runtime.h"
+#include "runtime/LegacyOreUiPatch.h"
 #include "platform/EffectPatches.h"
 #include "runtime/ConfigStorage.h"
 #include "platform/FlexiblePlacement.h"
@@ -305,6 +306,11 @@ void pollModuleKeybinds(bool dispatch) {
 
 void applyStorageCompletionLocked() {
     if (auto loaded=takeLoadedProfile(); loaded && loaded->requestRevision==configRevision) {
+        if(loaded->config.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
+           !syncLegacyOreUi(loaded->config.guiStyle.legacyPlayScreen)){
+            loaded->config.guiStyle.legacyPlayScreen=config.guiStyle.legacyPlayScreen;
+            logGuiInfo("LegacyOreUI: profile change rejected, bundle missing or modified");
+        }
         config=std::move(loaded->config);
         configSourceDocument=std::move(loaded->sourceDocument);
         configEdits={};
@@ -411,6 +417,8 @@ bool loadRuntimeConfig(std::filesystem::path const& path) {
         if(!output || !MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
     }
     config = candidate;
+    if(!syncLegacyOreUi(config.guiStyle.legacyPlayScreen))
+        logGuiInfo("LegacyOreUI: bundle unavailable or modified; no file changed");
     configSourceDocument=*content;
     configEdits={};
     configPath = path;
@@ -444,6 +452,10 @@ RuntimeConfigView runtimeConfigView() {
 bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t expectedRevision,std::uint32_t bindingEdits) {
     std::lock_guard lock(serviceMutex);
     if(!active||configPath.empty()||configRevision!=expectedRevision||!validRuntimeConfig(next))return false;
+    if(next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
+       !syncLegacyOreUi(next.guiStyle.legacyPlayScreen)){
+        logGuiInfo("LegacyOreUI: setting rejected; bundle unavailable or modified");return false;
+    }
     recordProfileEdits(configEdits,ll::reflection::serialize<ConfigJson>(config).value(),
         ll::reflection::serialize<ConfigJson>(next).value());
     // Explicit Clear/Reset may leave a value unchanged. Claim these slots only
@@ -458,6 +470,10 @@ bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t expec
 bool updateRuntimeConfig(RuntimeConfig const& next) {
     std::lock_guard lock(serviceMutex);
     if (!active || configPath.empty() || !validRuntimeConfig(next)) return false;
+    if(next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
+       !syncLegacyOreUi(next.guiStyle.legacyPlayScreen)){
+        logGuiInfo("LegacyOreUI: setting rejected; bundle unavailable or modified");return false;
+    }
     recordProfileEdits(configEdits,ll::reflection::serialize<ConfigJson>(config).value(),
         ll::reflection::serialize<ConfigJson>(next).value());
     config = next;

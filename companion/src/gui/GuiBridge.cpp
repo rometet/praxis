@@ -1542,7 +1542,7 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
         {"チャンク情報HUD", "Chunks ChunkBorders チャンク座標 高さ",
          "現在チャンクと高さの範囲", &config.chunkBorder.showHud, true},
         {"TabTPS", "TabTPS TPS MSPT Ping CPU メモリ サーバー性能",
-         "サーバー観測値のTab/ActionBar/BossBar表示", nullptr, false, true},
+         "サーバー観測値のTab/ActionBar/BossBar表示", nullptr, true, true},
         {"設計図・材料HUD / HUD配置", "Schematic Materials LHolo HUD Layout Editor 位置 倍率",
          "設計図と材料の表示はLHolo側。配置はHUD配置で調整", nullptr, true},
         {"照準ブロック情報 (Jade相当)", "BlockInfo Jade WAILA 照準 ブロック エンティティ アイコン パネル",
@@ -1711,7 +1711,11 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
     if(card.placement){
         ImGui::SeparatorText("プレビューで位置・倍率を調整");
         constexpr int targetForCard[]{0,1,2,-1,5,4,-1,6,-1};
-        if(hudDetail==7){
+        if(hudDetail==6){
+            if(ImGui::Button("Tab 配置")){hudLayoutTargetRequest=8;selected=-9;}
+            if(ImGui::Button("Action Bar 配置")){hudLayoutTargetRequest=9;selected=-9;}
+            if(ImGui::Button("Boss Bar 配置")){hudLayoutTargetRequest=10;selected=-9;}
+        }else if(hudDetail==7){
             if(ImGui::Button("設計図HUDの配置")){hudLayoutTargetRequest=6;selected=-9;}
             if(ImGui::GetContentRegionAvail().x>ImGui::GetFontSize()*10.f)ImGui::SameLine();
             if(ImGui::Button("材料HUDの配置")){hudLayoutTargetRequest=7;selected=-9;}
@@ -1828,8 +1832,6 @@ void drawLegacyPraxis(void* context) noexcept {
     try {
         GuiContextScope contextScope(context);
         if (sharedFontRequired.load(std::memory_order_acquire) && !sharedLegacyUiFontReady(context)) return;
-        LegacyUiScope legacyScope;
-
         // Host callbacks can run on the input thread; consume their intent only
         // here on the drawing thread. Internal pages keep their current route.
         if (openModuleListPending.exchange(false, std::memory_order_acq_rel)) {
@@ -1857,6 +1859,7 @@ void drawLegacyPraxis(void* context) noexcept {
 
         auto view=runtimeConfigView();
         auto config=std::move(view.config);auto revision=view.revision;
+        LegacyUiScope legacyScope(config.guiStyle.fontSize);
         std::uint32_t bindingEdits{};
         GuiStyleOptions canonical{};
         canonical.fontFamily = config.guiStyle.fontFamily;
@@ -1896,7 +1899,7 @@ void drawLegacyPraxis(void* context) noexcept {
             ImGui::PushStyleColor(ImGuiCol_Button, active
                 ? ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive)
                 : ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
-            if (ImGui::Button(label, {-1.0f, 31.0f})) selected = page;
+            if (ImGui::Button(label, {-1.0f, std::max(31.0f, ImGui::GetFrameHeight())})) selected = page;
             ImGui::PopStyleColor();
             if (active) {
                 auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
@@ -1928,7 +1931,7 @@ void drawLegacyPraxis(void* context) noexcept {
         // verification viewport still has a usable content column.
         float const sidebarWidth = std::clamp(
             std::max(labelWidth, ImGui::GetContentRegionAvail().x * 0.21f),
-            128.0f, 176.0f);
+            128.0f, std::max(176.0f, std::min(labelWidth, ImGui::GetContentRegionAvail().x * 0.43f)));
         ImGui::BeginChild("##praxis_sidebar", {sidebarWidth, 0.0f}, ImGuiChildFlags_Borders);
         ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark),"PRAXIS");
         ImGui::SameLine();ImGui::TextDisabled("CLIENT");
@@ -2068,9 +2071,15 @@ void drawLegacyPraxis(void* context) noexcept {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::SetNextItemWidth(std::max(1.0f, std::min(240.0f, ImGui::GetContentRegionAvail().x - 110.0f)));
+            changed |= ImGui::SliderFloat("文字サイズ##praxis_font_size", &config.guiStyle.fontSize, 12.0f, 24.0f, "%.0f px");
+            if (ImGui::Button("初期サイズに戻す")) { config.guiStyle.fontSize = 18.0f; changed = true; }
             ImGui::PushStyleColor(ImGuiCol_Text,{1.f,.72f,.28f,1.f});
             ImGui::TextWrapped("フォント変更は次回起動時に反映されます。");ImGui::PopStyleColor();
             ImGui::TextWrapped("表示確認: Praxis Client / 日本語テスト / ABC xyz / 0123456789 / !?#");
+            ImGui::SeparatorText("Minecraft UI");
+            changed |= ImGui::Checkbox("旧サーバー画面（BDS優先）",&config.guiStyle.legacyPlayScreen);
+            ImGui::TextWrapped("26.60.05 専用。旧Ore UIのサーバー一覧に戻し、追加サーバーを上に表示します。反映にはMinecraftの再起動が必要です。");
             ImGui::SeparatorText("グローバルキー割当");
             ImGui::TextWrapped("機能のON/OFF、カメラ、所持品操作、地図などの実行キーは「キー割当」でまとめて変更できます。");
             if (ImGui::Button("キー割当を開く")) selected = -4;

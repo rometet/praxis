@@ -746,6 +746,7 @@ void renderCase(ImVec2 viewport, int family, float hostScale, bool capture) {
             }
             check(sidebar && sidebar->FontWindowScale==1.f, "Praxis sidebar has original font scale");
             {
+                { LegacyUiScope enlarged(22.f); check(std::abs(ImGui::GetFontSize()-22.f)<.01f, "adjusted UI font size"); }
                 LegacyUiScope scope;
                 check(ImGui::GetFontSize()==18.f, "logical font unaffected by host scale");
                 check(ImGui::GetFontSize()+2*ImGui::GetStyle().FramePadding.y<=31.f,

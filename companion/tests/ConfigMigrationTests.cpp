@@ -1,4 +1,5 @@
 #include "core/RuntimePolicy.h"
+#include "core/LegacyPlayScreenPolicy.h"
 #include "runtime/ConfigMigration.h"
 #include "support/SdkCodecApi.h"
 #include "runtime/ConfigCodec.h"
@@ -24,7 +25,8 @@ int main(){
   expected.inventorySortOptions.excludedInventory[0]=expected.inventorySortOptions.excludedInventory[35]=true;
   expected.inventorySortOptions.excludedStorage[0]=expected.inventorySortOptions.excludedStorage[53]=true;
   expected.inventoryTransfer=true;expected.inventoryTransferOptions={false,true,false,true,false,false,true};
-  expected.fullbright=true;expected.brightness=12;expected.guiStyle.fontFamily=2;
+  expected.fullbright=true;expected.brightness=12;expected.guiStyle.fontFamily=2;expected.guiStyle.fontSize=22.f;expected.guiStyle.legacyPlayScreen=true;
+  expected.informationOptions.hudLayouts.tabTps[1]={true,17,-25,1.4f,8};
   expected.informationOptions.bundlePreview=true;expected.zoomModifiers=1;expected.mapToggleModifiers=4;
   expected.hitboxOptions={true,true,false,120,128,0x12345678};
   expected.shapeOverlay.shapes[0].name="日本語の球";
@@ -49,6 +51,27 @@ int main(){
    check(!runtimeSettings(loaded,kAllRenderPasses,0).on(Feature::WeatherChanger),"Weather unavailable backend does not publish enable");
   }
   auto good=ll::reflection::serialize<Json>(expected).value();
+  {auto old=good;old["guiStyle"].erase("legacyPlayScreen");RuntimeConfig loaded;
+   check(decodeRuntimeConfig(old,loaded)&&!loaded.guiStyle.legacyPlayScreen,"old configs retain vanilla play screen");
+   check(decodeRuntimeConfig(good,loaded)&&loaded.guiStyle.legacyPlayScreen,"legacy play screen setting roundtrip");
+   check(runtimeSettings(loaded,kAllRenderPasses).legacyPlayScreen,"play screen setting published");
+   std::string bundle="unrelated-prefix;";
+   for(auto const& [original,patched]:legacyOreUiEdits){bundle+=original;bundle+=";";}
+   auto vanilla=bundle;
+   check(transformLegacyOreUi(bundle,true)&&bundle!=vanilla,"legacy Ore UI patch succeeds");
+   auto patched=bundle;
+   check(!transformLegacyOreUi(bundle,true)&&bundle==patched,"already patched input not rewritten");
+   check(transformLegacyOreUi(bundle,false)&&bundle==vanilla,"legacy Ore UI patch exactly reversible");
+   std::string unsupported="unknown bundle";
+   check(!transformLegacyOreUi(unsupported,true)&&unsupported=="unknown bundle","unsupported bundles untouched");}
+  {auto old=good;old["informationOptions"]["hudLayouts"].erase("tabTps");RuntimeConfig loaded;
+   check(decodeRuntimeConfig(old,loaded)&&loaded.informationOptions.hudLayouts.tabTps==std::array<HudTransform,3>{},"old configs retain automatic TabTPS positions");
+   check(decodeRuntimeConfig(good,loaded)&&loaded.informationOptions.hudLayouts.tabTps==expected.informationOptions.hudLayouts.tabTps,"TabTPS layouts roundtrip");
+   loaded.informationOptions.hudLayouts.tabTps[1].anchor=9;check(!validRuntimeConfig(loaded),"invalid TabTPS anchor rejected");}
+  {auto old=good;old["guiStyle"].erase("fontSize");RuntimeConfig loaded;
+   check(decodeRuntimeConfig(old,loaded)&&loaded.guiStyle.fontSize==18.f,"legacy UI font size defaults to 18");
+   check(decodeRuntimeConfig(good,loaded)&&loaded.guiStyle.fontSize==22.f,"UI font size roundtrip");
+   loaded.guiStyle.fontSize=25.f;check(!validRuntimeConfig(loaded),"out of range font size rejected");}
   check(good["shapeOverlay"]["shapes"][0]["name"].get<std::string>()=="日本語の球",
    "MiniHUD Japanese shape names stay UTF-8 through the JSON codec");
   {RuntimeConfig utf8;auto merged=typedConfigDocument(good,ll::reflection::serialize<Json>(RuntimeConfig{}).value());
