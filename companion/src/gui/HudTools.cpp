@@ -6,6 +6,8 @@
 #include "map/MapRuntime.h"
 #include "gui/GuiBridge.h"
 #include "runtime/Runtime.h"
+#include "core/TabTpsLayoutSnapshot.h"
+#include "platform/TabTpsClient.h"
 #include "core/InventoryActionPolicy.h"
 #include <atomic>
 #include <memory>
@@ -24,6 +26,7 @@
 #include <cctype>
 
 namespace praxis::companion {
+std::string unifiedHotkeyTestResetStatus;
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
 std::array<bool,256> unifiedHotkeyTestKeys{};
 bool unifiedHotkeyTestOwner{true};
@@ -187,10 +190,17 @@ if(group==6){
     if(group==2){c.mapToggleKey=operation==0?key:operation==1?0:defaults.mapToggleKey;c.mapToggleModifiers=operation==0?modifiers:8;}
     return (group>=0&&group<=2)||group==standaloneToggleGroupMiniHud||group==standaloneToggleGroupFastBlock;
 }
+std::string resetAllBindings(RuntimeConfig& c,OptionalLholo& host,bool& changed,
+    std::uint32_t& bindingEdits,BindingCommit const& commit);
 }
 void cancelUnifiedHotkeyCapture() noexcept {captureGeneration.fetch_add(1,std::memory_order_acq_rel);}
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
 bool unifiedHotkeyTestCapturing() noexcept {return currentCaptureActive();}
+bool unifiedHotkeyTestResetAll(RuntimeConfig& c,std::uint32_t& bindingEdits,BindingCommit const& commit) {
+    OptionalLholo host;bool changed=false;
+    unifiedHotkeyTestResetStatus=resetAllBindings(c,host,changed,bindingEdits,commit);
+    return changed;
+}
 #endif
 namespace {
 bool isCameraRow(Binding const& row) {    return row.group==0&&(row.id==static_cast<int>(Feature::Freelook)||row.id==static_cast<int>(Feature::FreeCamera));
@@ -200,7 +210,7 @@ HotkeyChord effectiveChord(Binding const& row) {
     if(isCameraRow(row))chord.modifiers=cameraHotkeyModifiers(chord.modifiers);
     return chord;
 }
-std::vector<Binding> collectUnifiedBindings(RuntimeConfig& c,OptionalLholo& host) {
+std::vector<Binding> collectUnifiedBindings(RuntimeConfig& c,OptionalLholo& host,bool* complete=nullptr) {
     std::vector<Binding> rows;
     for(unsigned i=0;i<featureCount;++i)if(ownedFeatureSlotMask&featureRegistryBit(i))rows.push_back({featureDisplayName(featureNames[i]),{unsigned(c.keybinds[i]),c.keybindModifiers[i],1},0,int(i)});
     rows.push_back({"FlexiblePlacement: 回転 HOLD",{unsigned(c.flexiblePlacementOptions.rotationKey),c.flexiblePlacementOptions.rotationModifiers,1},6,0});
@@ -229,9 +239,16 @@ std::vector<Binding> collectUnifiedBindings(RuntimeConfig& c,OptionalLholo& host
     auto const actionSettings=runtimeSettings(c,0);
     constexpr std::array actionLabels{"所持品の整理を実行","同種をまとめ移動","全体を移動","所持品操作を取消"};
     for(unsigned i=0;i<unsigned(InventoryAction::Count);++i)rows.push_back({actionLabels[i],inventoryActionBinding(actionSettings,InventoryAction(i)),5,int(i)});
-    if(host.ready())for(unsigned i=0,n=std::min(host.api.hotkey_count(),128u);i<n;++i) {
+    auto const count=host.ready()?host.api.hotkey_count():0u;
+    if(complete)*complete=!host.ready()||(count>0&&count<=128);
+    for(unsigned i=0;i<std::min(count,128u);++i) {
         HudControlHotkeyV1 row{};row.size=sizeof(row);
-        if(host.api.read_hotkey(i,&row)&&row.size==sizeof(row)&&row.key<=255&&row.modifiers<=7){row.label[127]=0;rows.push_back({row.label,{row.key,lholoModifiersToPraxis(row.modifiers),row.contexts},3,int(row.id)});}
+        if(!host.api.read_hotkey(i,&row)||row.size!=sizeof(row)||row.key>255||row.modifiers>7) {
+            if(complete)*complete=false;
+            continue;
+        }
+        row.label[127]=0;
+        rows.push_back({row.label,{row.key,lholoModifiersToPraxis(row.modifiers),row.contexts},3,int(row.id)});
     }
     rows.push_back({"Praxisメニュー (F10)",{VK_F10,8,3},-1,0});
     rows.push_back({"Minecraft全画面 (F11)",{VK_F11,8,3},-1,1});
@@ -263,9 +280,54 @@ void drawUnifiedCaptureModal(RuntimeConfig& c,OptionalLholo& host,bool& changed,
         }
     }
 }
+std::string resetAllBindings(RuntimeConfig& c,OptionalLholo& host,bool& changed,
+    std::uint32_t& bindingEdits,BindingCommit const& commit) {
+    auto const original=c;
+    auto const originalEdits=bindingEdits;
+    bool complete{};
+    auto const rows=collectUnifiedBindings(c,host,&complete);
+    if(!complete)return "LHoloのキー割当をすべて読み取れないため初期化を中止しました。";
+    std::vector<Binding> applied;
+    applied.reserve(rows.size());
+    std::string failed;
+    auto append=[&](std::string& target,std::string const& label) {
+        if(!target.empty())target+="・";
+        target+=label.empty()?"名称未設定":label;
+    };
+    for(auto const& row:rows) {
+        if(row.group<0)continue;
+        if(setBinding(c,host,row.group,row.id,0,0,2,bindingEdits)) {
+            if(row.group==3||row.group==4)applied.push_back(row);
+        } else append(failed,row.label);
+    }
+    if(failed.empty()&&commit) {
+        try {if(!commit())failed="Praxis（設定変更を拒否）";}
+        catch (...) {failed="Praxis（設定更新中の例外）";}
+    }
+    if(failed.empty()){
+        changed=!commit;
+        return host.ready()?"PraxisとLHoloの全割当を初期化しました。":"Praxisの全割当を初期化しました。";
+    }
+    std::string rollbackFailed;
+    for(auto it=applied.rbegin();it!=applied.rend();++it) {
+        auto const chord=effectiveChord(*it);
+        auto const operation=chord.key?0u:1u;
+        if(!setBinding(c,host,it->group,it->id,chord.key,chord.modifiers,operation,bindingEdits))
+            append(rollbackFailed,it->label);
+    }
+    // Local values are restored exactly, including unknown future slots.
+    // External writes are compensated individually above; any failure is named.
+    c=original;
+    bindingEdits=originalEdits;
+    std::string message="初期化に失敗しました: "+failed+"。";
+    if(rollbackFailed.empty())message+="適用済み項目を元へ戻しました。";
+    else message+="ロールバックにも失敗: "+rollbackFailed
+        +"。一部の外部設定が初期化後のまま残っている可能性があります。";
+    return message;
+}
 } // namespace
 
-void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdits) {
+void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdits,BindingCommit const& commit) {
     if(capture.group>=0&&(capture.generation!=captureGeneration.load(std::memory_order_acquire)||!captureOwnerActive()))capture={};
     OptionalLholo host;
     static char search[128]{};static bool conflictsOnly{};static int category{};
@@ -447,9 +509,10 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
     if(ImGui::Button("全割当を初期化"))ImGui::OpenPopup("全割当の初期化##confirm");
     if(ImGui::BeginPopupModal("全割当の初期化##confirm",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
         ImGui::TextWrapped("Praxisと連携中のLHoloのキー割当をすべて初期値に戻します。");
-        if(ImGui::Button("初期化する")){for(auto const& row:rows)if(row.group>=0)changed=setBinding(c,host,row.group,row.id,0,0,2,bindingEdits)||changed;ImGui::CloseCurrentPopup();}
+        if(ImGui::Button("初期化する")){unifiedHotkeyTestResetStatus=resetAllBindings(c,host,changed,bindingEdits,commit);ImGui::CloseCurrentPopup();}
         ImGui::SameLine();if(ImGui::Button("キャンセル"))ImGui::CloseCurrentPopup();ImGui::EndPopup();
     }
+    if(!unifiedHotkeyTestResetStatus.empty())ImGui::TextWrapped("%s",unifiedHotkeyTestResetStatus.c_str());
     drawUnifiedCaptureModal(c,host,changed,bindingEdits);
 }
 
@@ -527,13 +590,20 @@ bool unifiedHotkeyTestApplyBinding(RuntimeConfig& c,int group,int id,unsigned ke
 }
 unsigned hudLayoutTestTargetCount{};
 int hudLayoutTestSelectedTarget{-1};
+std::string hudLayoutTestSaveStatus;
+bool hudLayoutTestDirty{};
+std::array<HudRect,11> hudLayoutTestPanelRects{};
+std::array<bool,11> hudLayoutTestSnapshotRects{};
 #endif
-void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
+void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget,HudLayoutSaveCallback const& save,
+    HudDraftOwner owner,std::function<HudDraftOwner()> const& currentOwner) {
+    static HudDraftOwner draftOwner;
     OptionalLholo host;static HudLayoutOptions draft;static bool initialized{};static int selected{};
-    static std::array<HudControlLayoutV1,2> foreign{};static bool foreignReady{},dirty{},foreignDirty{};static std::string saveStatus;
-    auto refresh=[&]{draft=c.informationOptions.hudLayouts;initialized=true;dirty=false;foreignDirty=false;saveStatus.clear();foreignReady=host.ready();
+    static std::array<HudControlLayoutV1,2> foreign{};static bool foreignReady{},dirty{},localDirty{},foreignDirty{};
+    static unsigned foreignDirtyMask{};static std::string saveStatus;
+    auto refresh=[&]{draftOwner=owner;draft=c.informationOptions.hudLayouts;initialized=true;dirty=false;localDirty=false;foreignDirty=false;foreignDirtyMask=0;saveStatus.clear();foreignReady=host.ready();
         for(unsigned i=0;i<2;++i){foreign[i]={};foreign[i].size=sizeof(foreign[i]);if(foreignReady&&!host.api.read_layout(i,&foreign[i]))foreignReady=false;}};
-    if(!initialized||(!dirty&&(draft!=c.informationOptions.hudLayouts||foreignReady!=host.ready())))refresh();
+    if(!initialized||(!dirty&&(draftOwner!=owner||draft!=c.informationOptions.hudLayouts||foreignReady!=host.ready())))refresh();
     // Explicit navigation from a HUD detail page chooses its exact panel.
     // Never discard a dirty draft merely to switch targets or reconnect LHolo.
     if(requestedTarget>=6&&requestedTarget<8&&!foreignReady&&!dirty)refresh();
@@ -545,14 +615,51 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     ImGui::TextWrapped("プレビューをドラッグして移動。変更は「保存」で確定し、「読込み」で取り消せます。");
     if(ImGui::Button("読込み"))refresh();ImGui::SameLine();
     if(ImGui::Button("保存")){
-        bool accepted=true;
-        if(foreignDirty){if(!host.ready())accepted=false;else for(auto const& value:foreign)if(!host.api.write_layout(&value,0))accepted=false;}
-        if(accepted){c.informationOptions.hudLayouts=draft;changed=true;dirty=false;foreignDirty=false;saveStatus="配置を保存しました。Praxisの配置は現在の設定と保存設定に含まれます。";}
-        else saveStatus="LHoloの配置を保存できませんでした。「読込み」後に再試行してください。Praxisの下書きは未保存です。";
+        changed=false; // The callback applies this draft synchronously.
+        bool const hadLocalChanges=localDirty;
+        bool const hadForeignChanges=foreignDirtyMask!=0;
+        bool localAccepted=!hadLocalChanges;
+        if(dirty&&draftOwner!=(currentOwner?currentOwner():owner)){
+            localAccepted=false;
+            saveStatus="設定またはプロファイルが変わりました。保存せず「読込み」で最新の配置を確認してください。";
+        } else if(hadLocalChanges){
+            auto next=c;next.informationOptions.hudLayouts=draft;
+            auto const result=save ? save(next) : HudLayoutSaveResult::Rejected;
+            if(result!=HudLayoutSaveResult::Rejected)++draftOwner.revision;
+            localAccepted=result==HudLayoutSaveResult::Saved;
+            if(localAccepted)localDirty=false;
+            else if(result==HudLayoutSaveResult::MemoryOnly)
+                saveStatus="Praxisのメモリへは反映されましたが、ディスク保存に失敗しました。下書きを保持しているので再試行してください。LHoloへはまだ書き込んでいません。";
+            else saveStatus="Praxisが配置を拒否しました。設定リビジョン・値・保存先を確認してください。下書きは保持され、LHoloへはまだ書き込んでいません。";
+        }
+        if(localAccepted&&hadForeignChanges&&currentOwner&&currentOwner()!=draftOwner){
+            localAccepted=false;
+            saveStatus="設定が変わったためLHoloへの保存を中止しました。「読込み」で確認してください。";
+        }
+        if(localAccepted){
+            std::string failedPanels;
+            if(foreignDirtyMask&&!host.ready())failedPanels="設計図・材料（LHolo未接続）";
+            else for(unsigned i=0;i<2;++i)if(foreignDirtyMask&(1u<<i)){
+                if(host.api.write_layout(&foreign[i],0))foreignDirtyMask&=~(1u<<i);
+                else {if(!failedPanels.empty())failedPanels+="・";failedPanels+=i==0?"設計図":"材料";}
+            }
+            foreignDirty=foreignDirtyMask!=0;dirty=localDirty||foreignDirty;
+            if(!failedPanels.empty())
+                saveStatus=std::string(hadLocalChanges?"Praxisの配置は保存しました。":"")
+                    +"LHoloの "+failedPanels+" を保存できませんでした。成功したパネルだけを確定し、失敗した下書きを保持しています。";
+            else if(hadLocalChanges||hadForeignChanges)
+                saveStatus=hadLocalChanges
+                    ?"配置を保存しました。Praxisのディスク保存を確認し、LHoloの変更パネルだけを書き込みました。"
+                    :"LHoloの変更した配置パネルだけを保存しました。";
+            else saveStatus="保存する変更はありません。";
+        }
     }ImGui::SameLine();
-    if(ImGui::Button("全体を初期化")){draft.panels={};draft.effects={};draft.tabTps={};for(auto& value:foreign){value.custom=0;value.scale=1;value.x=value.y=0;value.anchor=0;}foreignDirty=foreignReady;dirty=true;}
+    if(ImGui::Button("全体を初期化")){draft.panels={};draft.effects={};draft.tabTps={};for(auto& value:foreign){value.custom=0;value.scale=1;value.x=value.y=0;value.anchor=0;}localDirty=true;foreignDirtyMask=foreignReady?3u:0u;foreignDirty=foreignReady;dirty=true;}
     if(dirty)ImGui::TextDisabled("未保存の編集があります");
     if(!saveStatus.empty())ImGui::TextWrapped("%s",saveStatus.c_str());
+#ifdef PRAXIS_HUD_TOOLS_HEADLESS
+    hudLayoutTestSaveStatus=saveStatus;hudLayoutTestDirty=dirty;
+#endif
     std::vector<unsigned> targets{0,1,2,3,4,5,8,9,10};
     if(foreignReady){targets.push_back(6);targets.push_back(7);}
     auto const count=static_cast<unsigned>(targets.size());
@@ -579,7 +686,8 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
     hudLayoutTestSelectedTarget=selected;
 #endif
-    disabledTextWrapped("枠の大きさは目安です。LHoloの倍率は現在のHUD倍率に掛け合わせます。");
+    auto const tabTpsSnapshots=tabtps::panelSnapshots();
+    disabledTextWrapped("TabTPSは最後に実描画した矩形を使用し、未描画時は目安です。LHoloの倍率は現在のHUD倍率に掛け合わせます。");
     auto display=ImGui::GetIO().DisplaySize;float cw=std::max(100.f,ImGui::GetContentRegionAvail().x),ch=std::max(80.f,std::min(360.f,ImGui::GetContentRegionAvail().y));
     float ratio=std::min(cw/std::max(1.f,display.x),ch/std::max(1.f,display.y));
     auto start=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();draw->AddRectFilled(start,{start.x+display.x*ratio,start.y+display.y*ratio},IM_COL32(25,28,33,255));
@@ -596,11 +704,25 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     ImVec2 selectedMin{},selectedMax{};bool selectedBox{};
     for(unsigned i:targets){
         HudTransform t=!isForeign(i)?localTransform(draft,i):HudTransform{foreign[i-6].custom!=0,foreign[i-6].x,foreign[i-6].y,foreign[i-6].scale,int(foreign[i-6].anchor)};
-        auto box=defaults[i];if(t.custom){
-            float legacyScale=i<2?o.scale:i==2?o.playerHud.offhandScale:i==3?o.playerHud.foodScale:i==5?o.effectTimer.scale:1.f;
-            box.width*=t.scale/legacyScale;box.height*=t.scale/legacyScale;
+        auto box=defaults[i];
+        bool snapshotRect=false;
+        if(tabTpsLayoutTarget(int(i))){
+            auto const& snapshot=tabTpsSnapshots[i-8];
+            auto const preview=tabtps::freshPanel(snapshot,worldGeneration.load(),GetTickCount64())
+                ?tabtps::previewPanelRect(snapshot,t,display.x,display.y):HudRect{};
+            if(preview.width>0.f&&preview.height>0.f){box=preview;snapshotRect=true;}
         }
-        box=transformHud(box,t,display.x,display.y);box=placeHud(box,display.x,display.y,{});
+        if(!snapshotRect){
+            if(t.custom){
+                float legacyScale=i<2?o.scale:i==2?o.playerHud.offhandScale:i==3?o.playerHud.foodScale:i==5?o.effectTimer.scale:1.f;
+                box.width*=t.scale/legacyScale;box.height*=t.scale/legacyScale;
+            }
+            box=transformHud(box,t,display.x,display.y);
+        }
+        box=placeHud(box,display.x,display.y,{});
+#ifdef PRAXIS_HUD_TOOLS_HEADLESS
+        hudLayoutTestPanelRects[i]=box;hudLayoutTestSnapshotRects[i]=snapshotRect;
+#endif
         ImVec2 a{start.x+box.x*ratio,start.y+box.y*ratio},z{a.x+box.width*ratio,a.y+box.height*ratio};
         if(i==unsigned(selected)){selectedMin=a;selectedMax=z;selectedBox=true;}
         draw->AddRectFilled(a,z,i==unsigned(selected)?IM_COL32(110,65,76,220):IM_COL32(50,65,76,180));draw->AddRect(a,z,IM_COL32(180,180,195,255));
@@ -609,7 +731,10 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
         if(ImGui::IsItemHovered())ImGui::SetTooltip("%s / 左ドラッグで移動",localName(i));
         if(ImGui::IsItemClicked())selected=i;
         if(ImGui::IsItemActive()&&ImGui::IsMouseDragging(0)){box.x+=ImGui::GetIO().MouseDelta.x/ratio;box.y+=ImGui::GetIO().MouseDelta.y/ratio;moveHud(t,box,display.x,display.y);
-            if(i<5)draft.panels[i]=t;else if(i==5)draft.effects=t;else if(tabTpsLayoutTarget(int(i)))draft.tabTps[i-8]=t;else {foreign[i-6].custom=1;foreign[i-6].x=t.x;foreign[i-6].y=t.y;foreign[i-6].anchor=t.anchor;foreignDirty=true;}dirty=true;}
+            if(i<5){draft.panels[i]=t;localDirty=true;}
+            else if(i==5){draft.effects=t;localDirty=true;}
+            else if(tabTpsLayoutTarget(int(i))){draft.tabTps[i-8]=t;localDirty=true;}
+            else {foreign[i-6].custom=1;foreign[i-6].x=t.x;foreign[i-6].y=t.y;foreign[i-6].anchor=t.anchor;foreignDirtyMask|=1u<<(i-6);foreignDirty=true;}dirty=true;}
         ImGui::PopID();ImGui::SetCursorPos(saved);
         char const* labels[]{"情報","装備","左手","満腹","チャンク","状態効果","設計図","材料","TabTPS Tab","TabTPS Action","TabTPS Boss"};
         ImVec4 clip{a.x+1,a.y+1,z.x-1,z.y-1};
@@ -631,10 +756,10 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     if(ImGui::Button("基準へ揃える")){transform.custom=true;transform.x=transform.y=0;edited=true;}ImGui::SameLine();
     if(ImGui::Button("初期化")){transform={};edited=true;}
     if(edited){if(validHudTransform(transform)){
-        if(!editingForeign&&selected<5)draft.panels[selected]=transform;
-        else if(!editingForeign&&selected==5)draft.effects=transform;
-        else if(tabTpsLayoutTarget(selected))draft.tabTps[selected-8]=transform;
-        else {auto& value=foreign[selected-6];value.custom=transform.custom;value.x=transform.x;value.y=transform.y;value.scale=transform.scale;value.anchor=transform.anchor;foreignDirty=true;}
+        if(!editingForeign&&selected<5){draft.panels[selected]=transform;localDirty=true;}
+        else if(!editingForeign&&selected==5){draft.effects=transform;localDirty=true;}
+        else if(tabTpsLayoutTarget(selected)){draft.tabTps[selected-8]=transform;localDirty=true;}
+        else {auto& value=foreign[selected-6];value.custom=transform.custom;value.x=transform.x;value.y=transform.y;value.scale=transform.scale;value.anchor=transform.anchor;foreignDirtyMask|=1u<<(selected-6);foreignDirty=true;}
         dirty=true;}}
     if(!foreignReady)disabledTextWrapped("LHoloの配置連携は未準備です。Praxisの配置は編集できます。");
 }

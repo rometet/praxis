@@ -172,7 +172,8 @@ LholoPlacementState lholoPlacementState() noexcept {
     auto const status = lholoStatusFn(lease.module);
     if (!status) return LholoPlacementState::AbiUnavailable;
     auto const state = status();
-    if (state.statusBits != 0) return LholoPlacementState::Owned;
+    if (lholo_abi::statusRequiresFailClosed(state)) return LholoPlacementState::AbiUnavailable;
+    if (lholo_abi::statusReportsOwnership(state)) return LholoPlacementState::Owned;
     if (state.ownerToken != 0) {
         return state.ownerToken == flexibleExternalOwnerToken
             && state.ownerEpoch == flexibleExternalEpoch.load(std::memory_order_acquire)

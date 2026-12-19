@@ -13,6 +13,7 @@
 #include <fstream>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <chrono>
@@ -42,6 +43,32 @@ std::filesystem::path& profilesDirectory = *new std::filesystem::path;
 std::vector<std::string>& profileNames = *new std::vector<std::string>;
 std::optional<LoadedProfile>& loadedProfile = *new std::optional<LoadedProfile>;
 std::string& storageStatus = *new std::string("Storage not started");
+using SaveStateKey=std::pair<std::filesystem::path,std::uint64_t>;
+std::map<SaveStateKey,ConfigSaveState>& saveStates=*new std::map<SaveStateKey,ConfigSaveState>;
+
+// Only pending/retryable jobs need indefinite tracking (queue limit 32).
+// Keep a short completion window for polling after coalescing or disk I/O.
+std::map<std::filesystem::path,std::uint64_t>& activeSaves=*new std::map<std::filesystem::path,std::uint64_t>;
+std::deque<SaveStateKey>& completedSaves=*new std::deque<SaveStateKey>;
+void finishSave(SaveStateKey key,ConfigSaveState result) {
+    saveStates[key]=result;
+    completedSaves.push_back(std::move(key));
+    if(completedSaves.size()>64) {
+        saveStates.erase(completedSaves.front());
+        completedSaves.pop_front();
+    }
+}
+void supersedeSave(std::filesystem::path const& path) {
+    auto const active=activeSaves.find(path);
+    if(active==activeSaves.end())return;
+    finishSave({path,active->second},ConfigSaveState::Superseded);
+    activeSaves.erase(active);
+}
+bool trackingSave(Job const& job) {
+    if(job.operation!=Operation::Save||!job.revision)return false;
+    auto const active=activeSaves.find(job.path);
+    return active!=activeSaves.end()&&active->second==job.revision;
+}
 
 bool allowedName(std::string const& name) {
     return !name.empty() && name.size() <= 48 && std::all_of(name.begin(), name.end(), [](unsigned char c) {
@@ -123,6 +150,8 @@ void runStorage() {
                 else storageChanged.wait_until(lock,nextRetry);
             }
             storageInFlight=true;
+            if(trackingSave(job))
+                saveStates[{job.path,job.revision}]=ConfigSaveState::Pending;
         }
         bool success{};
         std::string detail;
@@ -145,6 +174,12 @@ void runStorage() {
         catch (...) { detail="Unknown storage error"; }
         std::lock_guard lock(storageMutex);
         storageInFlight=false;
+        if(trackingSave(job)) {
+            if(success) {
+                finishSave({job.path,job.revision},ConfigSaveState::Saved);
+                activeSaves.erase(job.path);
+            } else saveStates[{job.path,job.revision}]=ConfigSaveState::Failed;
+        }
         if (job.operation==Operation::Save && !success) {
             // A later owned save supersedes this failure; otherwise retain it.
             bool newer=std::any_of(storageJobs.begin(),storageJobs.end(),[&](Job const& value) {
@@ -152,6 +187,8 @@ void runStorage() {
             });
             if (!newer) failedSaves.push_back(std::move(job));
         } else if (success && (job.operation==Operation::Save || job.operation==Operation::Delete)) {
+            if(job.operation==Operation::Delete&&std::any_of(failedSaves.begin(),failedSaves.end(),
+                [&](Job const& value){return value.path==job.path;}))supersedeSave(job.path);
             std::erase_if(failedSaves,[&](Job const& value) { return value.path==job.path; });
         }
         storageStatus=success ? "Background config/profile operation complete" : "Config/profile I/O failed (pending file retained): " + detail;
@@ -163,6 +200,7 @@ bool enqueue(Job job) {
     if (!storageWorker.joinable() || storageStopping) return false;
     auto const save=job.operation==Operation::Save;
     auto const path=job.path;
+    auto const revision=job.revision;
     auto const obsolete=save ? std::count_if(failedSaves.begin(),failedSaves.end(),[&](Job const& value) { return value.path==path; }) : 0;
     // Only coalesce the consecutive tail save. Never cross a load/delete ordering boundary.
     if (job.operation == Operation::Save && !storageJobs.empty() && storageJobs.back().operation == Operation::Save
@@ -171,16 +209,26 @@ bool enqueue(Job job) {
         if (storageJobs.size()+failedSaves.size()-obsolete+(storageInFlight?1u:0u) >= 32) return false;
         storageJobs.push_back(std::move(job));
     }
+    if(save)supersedeSave(path);
+    if(save && revision) {
+        if(saveStates.contains({path,revision}))std::erase(completedSaves,SaveStateKey{path,revision});
+        activeSaves[path]=revision;
+        saveStates[{path,revision}]=ConfigSaveState::Pending;
+    }
     if (save) std::erase_if(failedSaves,[&](Job const& value) { return value.path==path; });
     storageStatus="Background config/profile operation queued";
     storageChanged.notify_one();
     return true;
 }
 }
-bool startConfigStorage(std::filesystem::path const& path) {
+bool startConfigStorage(std::filesystem::path const& path,std::uint64_t loadedRevision) {
     std::lock_guard lock(storageMutex);
     if (storageWorker.joinable()) return !storageStopping;
     if (path.empty() || !path.is_absolute()) return false;
+    if(loadedRevision&&!activeSaves.contains(path)) {
+        std::erase(completedSaves,SaveStateKey{path,loadedRevision});
+        finishSave({path,loadedRevision},ConfigSaveState::Saved);
+    }
     profilesDirectory=path.parent_path()/"profiles";
     loadedProfile.reset(); storageStopping=false;
     for (auto& failed : failedSaves) failed.shutdownRetried=false;
@@ -189,9 +237,15 @@ bool startConfigStorage(std::filesystem::path const& path) {
     catch (...) { storageJobs.clear(); return false; }
     return true;
 }
-bool queueConfigSave(RuntimeConfig const& value, std::filesystem::path const& path,std::string sourceDocument,ProfileEditHistory edits) {
+bool queueConfigSave(RuntimeConfig const& value, std::filesystem::path const& path,std::string sourceDocument,ProfileEditHistory edits,std::uint64_t revision) {
  if(!validRuntimeConfig(value) || sourceDocument.size()>1024*1024)return false;
- Job job{Operation::Save,path,value};job.sourceDocument=std::move(sourceDocument);job.edits=edits;return enqueue(std::move(job));
+ Job job{Operation::Save,path,value};job.revision=revision;job.sourceDocument=std::move(sourceDocument);job.edits=edits;return enqueue(std::move(job));
+}
+ConfigSaveState configSaveState(std::filesystem::path const& path,std::uint64_t revision) {
+    if(!revision)return ConfigSaveState::Unknown;
+    std::lock_guard lock(storageMutex);
+    auto const found=saveStates.find({path,revision});
+    return found==saveStates.end()?ConfigSaveState::Unknown:found->second;
 }
 bool queueProfileLoad(std::filesystem::path const& path, std::uint64_t revision) { return enqueue({Operation::Load,path,{},revision}); }
 bool queueProfileDelete(std::filesystem::path const& path) { return enqueue({Operation::Delete,path}); }

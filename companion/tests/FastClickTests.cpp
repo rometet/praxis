@@ -88,6 +88,46 @@ int main() {
             "no clock, destination or BuildContext movement is a no-op");
         test(fastPlacementNativeEffectDetailed(true,false,false),
             "clock movement remains sufficient evidence");
+        using Clock=FastPlacementClock;
+        auto const before=Clock::time_point{std::chrono::milliseconds{1000}};
+        auto const forced=Clock::time_point{std::chrono::milliseconds{900}};
+        auto const native=Clock::time_point{std::chrono::milliseconds{1100}};
+        test(!fastPlacementNativeClockMoved(before,before,before),
+            "ambiguous unchanged clock is not native evidence");
+        test(!fastPlacementNativeClockMoved(before,forced,forced),
+            "trial own clock write is not native evidence");
+        test(!fastPlacementNativeClockMoved(before,forced,before),
+            "return to original clock is not distinct native evidence");
+        test(fastPlacementNativeClockMoved(before,forced,native),
+            "distinct post-native clock is evidence");
+        test(fastPlacementClockRestore(false,false)==FastPlacementClockRestore::RestoreOriginal,
+            "no-op restores original clock");
+        test(fastPlacementClockRestore(true,true)==FastPlacementClockRestore::PreserveNative,
+            "clock-only native success preserves native clock");
+        test(fastPlacementClockRestore(false,true)==FastPlacementClockRestore::SetNow,
+            "context-only or block-only success replaces forced clock with now");
+        test(fastPlacementPredictionDisposition(0,false,true)==FastPlacementPredictionDisposition::Pending,
+            "prediction tick zero stays pending");
+        test(fastPlacementPredictionDisposition(1,false,true)==FastPlacementPredictionDisposition::Pending,
+            "prediction tick one stays pending");
+        test(fastPlacementPredictionDisposition(2,false,true)==FastPlacementPredictionDisposition::Pending,
+            "prediction tick two stays pending");
+        test(fastPlacementPredictionDisposition(3,true,false)==FastPlacementPredictionDisposition::Matching,
+            "matching prediction is retained without ACK");
+        test(fastPlacementPredictionDisposition(3,false,true)==FastPlacementPredictionDisposition::Rejected,
+            "air at tick three is one rejection");
+        test(fastPlacementPredictionDisposition(6,false,true)==FastPlacementPredictionDisposition::Rejected,
+            "later still-air observation is rejected");
+        test(fastPlacementPredictionDisposition(3,false,false)==FastPlacementPredictionDisposition::Replaced,
+            "different block is replacement not server rejection");
+        test(fastPlacementPredictionDisposition(10,true,false)==FastPlacementPredictionDisposition::Matching,
+            "matching tick ten remains observed");
+        test(fastPlacementPredictionDisposition(31,true,false)==FastPlacementPredictionDisposition::Matching,
+            "matching tick 31 remains observed");
+        test(fastPlacementPredictionDisposition(32,true,false)==FastPlacementPredictionDisposition::Expired,
+            "matching tick 32 expires");
+        test(fastPlacementPredictionDisposition(32,false,true)==FastPlacementPredictionDisposition::Rejected,
+            "air at expiry is still one rejection");
         test(fastPlacementTrialScale(200.f,150.f)>0.74f
             && fastPlacementTrialScale(200.f,150.f)<0.76f,
             "remote trial scale is 150/200");

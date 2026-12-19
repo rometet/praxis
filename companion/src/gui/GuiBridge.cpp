@@ -34,6 +34,7 @@
 #endif
 
 #include <Windows.h>
+#include "runtime/LegacyOreUiService.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
@@ -1471,13 +1472,19 @@ void drawProfiles(RuntimeConfig& config, bool& changed,std::uint64_t& revision,s
 
     ImGui::TextUnformatted("現在の設定: config.json");
     if (ImGui::Button("現在の設定を保存", {180.0f, 32.0f}))
-        status = flushRuntimeConfig() ? "保存しました" : "保存できませんでした";
+        status = flushRuntimeConfigAndWait(revision,2000)
+            ? "ディスクへ保存しました"
+            : "保存が完了していません。ストレージの再試行状態を確認してください";
     ImGui::TextUnformatted("設定名");
     ImGui::SetNextItemWidth(std::min(320.f,ImGui::GetContentRegionAvail().x));
     ImGui::InputText("##profile_name",profileName,sizeof(profileName));
     if (ImGui::Button("名前を付けて保存", {180.0f, 32.0f})) {
         if (changed) {
-            updateRuntimeConfigIfRevision(config,revision,bindingEdits);
+            if(!updateRuntimeConfigIfRevision(config,revision,bindingEdits)) {
+                changed=false;
+                status="設定の更新が拒否されたためプロファイルを保存できませんでした。";
+                return;
+            }
             auto view=runtimeConfigView();config=std::move(view.config);revision=view.revision;
             changed=false;bindingEdits=0;
         }
@@ -2079,7 +2086,36 @@ void drawLegacyPraxis(void* context) noexcept {
             ImGui::TextWrapped("表示確認: Praxis Client / 日本語テスト / ABC xyz / 0123456789 / !?#");
             ImGui::SeparatorText("Minecraft UI");
             changed |= ImGui::Checkbox("旧サーバー画面（BDS優先）",&config.guiStyle.legacyPlayScreen);
+            ImGui::PushStyleColor(ImGuiCol_Text,{1.f,.72f,.28f,1.f});
+            ImGui::TextWrapped("警告: Minecraft本体のHBUIファイルを変更します。検証済みの元ファイルと変更後ファイル以外は拒否し、設定のディスク保存完了後に専用ワーカーがアトミックに更新します。");
+            ImGui::PopStyleColor();
             ImGui::TextWrapped("26.60.05 専用。旧Ore UIのサーバー一覧に戻し、追加サーバーを上に表示します。反映にはMinecraftの再起動が必要です。");
+            auto const legacyStatus=runtimeLegacyOreUiStatus();
+            auto const stateText=[](LegacyOreUiFileState state)->char const* {
+                switch(state) {
+                case LegacyOreUiFileState::Unknown:return "不明";
+                case LegacyOreUiFileState::Missing:return "欠落";
+                case LegacyOreUiFileState::Original:return "検証済みの元ファイル";
+                case LegacyOreUiFileState::Patched:return "検証済みの変更後ファイル";
+                case LegacyOreUiFileState::Unsupported:return "未対応の内容（変更拒否）";
+                case LegacyOreUiFileState::ReadError:return "読込エラー（変更拒否）";
+                case LegacyOreUiFileState::TooLarge:return "サイズ超過（変更拒否）";
+                }
+                return "不明";
+            };
+            ImGui::TextWrapped("実ファイル状態: %s",stateText(legacyStatus.actual));
+            ImGui::TextWrapped("要求revision: %llu%s",static_cast<unsigned long long>(legacyStatus.revision),
+                legacyStatus.restartPending?" / 再起動待ち":"");
+            ImGui::TextWrapped("%s",legacyStatus.message.c_str());
+            if(!legacyStatus.actualSha256.empty())
+                ImGui::TextDisabled("実ファイル SHA-256: %s",legacyStatus.actualSha256.c_str());
+            if(legacyStatus.recoveryRecordFailed)
+                ImGui::TextWrapped("復元記録の書込みに失敗しました。記録が古いか存在しない可能性があります。");
+            else if(legacyStatus.restoreFailed&&!legacyStatus.recoveryRecordPath.empty())
+                ImGui::TextWrapped("復元記録: %s",legacyStatus.recoveryRecordPath.string().c_str());
+            if(legacyStatus.phase==LegacyOreUiApplyPhase::Failed||legacyStatus.restoreFailed) {
+                if(ImGui::Button("HBUI適用を再試行"))(void)retryLegacyOreUiApplication();
+            }
             ImGui::SeparatorText("グローバルキー割当");
             ImGui::TextWrapped("機能のON/OFF、カメラ、所持品操作、地図などの実行キーは「キー割当」でまとめて変更できます。");
             if (ImGui::Button("キー割当を開く")) selected = -4;
@@ -2087,12 +2123,23 @@ void drawLegacyPraxis(void* context) noexcept {
             drawHudSettings(config, changed, selected);
         } else if(selected==-9) {
             if(ImGui::Button("< HUD設定へ戻る"))selected=-8;
-            drawHudLayoutEditor(config,changed,hudLayoutTargetRequest);
+            drawHudLayoutEditor(config,changed,hudLayoutTargetRequest,
+                [&](RuntimeConfig const& next) {
+                    if(!updateRuntimeConfigIfRevision(next,revision,bindingEdits))
+                        return HudLayoutSaveResult::Rejected;
+                    return flushRuntimeConfigAndWait(revision+1,2000) ? HudLayoutSaveResult::Saved
+                        : HudLayoutSaveResult::MemoryOnly;
+                },{revision,view.profileGeneration},[]{
+                    auto const current=runtimeConfigView();
+                    return HudDraftOwner{current.revision,current.profileGeneration};
+                });
             hudLayoutTargetRequest=-1;
         } else if (selected == -21) {
             drawExperimentalFeaturesPage(config, changed, selected);
         } else if (selected == -4) {
-            drawUnifiedHotkeys(config,changed,bindingEdits);
+            drawUnifiedHotkeys(config,changed,bindingEdits,[&]{
+                return updateRuntimeConfigIfRevision(config,revision,bindingEdits);
+            });
         } else if (selected == -7) {
             ImGui::TextUnformatted("地図");
             ImGui::Separator();
@@ -2352,7 +2399,8 @@ void drawLegacyPraxis(void* context) noexcept {
         ImGui::EndChild();
         ImGui::End();
 
-        if (changed) updateRuntimeConfigIfRevision(config,revision,bindingEdits);
+        if(changed&&!updateRuntimeConfigIfRevision(config,revision,bindingEdits))
+            logGuiError("Praxis settings update rejected");
     } catch (...) { logGuiError("Praxis GUI drawing failed"); }
 }
 
@@ -2366,11 +2414,13 @@ void onVisibility(bool visible) noexcept {
     logGuiInfo(visible ? "LHolo bridge: F10 OPEN" : "LHolo bridge: F10 CLOSE");
 }
 bool hudNeeded() noexcept {
+    bool const tabNeeded=tabtps::tabHudNeeded();
+    if(!tabNeeded)tabtps::clearPanelSnapshots();
     return frameHudNeeded.load(std::memory_order_acquire)
         || shulkerPreviewNeeded()
         || informationHudNeeded()
         || blockInfoHudNeeded()
-        || tabtps::tabHudNeeded()
+        || tabNeeded
         || effectHudNeeded()
         || debugHudNeeded()
         || foodHudNeeded()
@@ -2398,7 +2448,7 @@ void drawChunkHud(void* context) noexcept {
         std::snprintf(text,sizeof(text),"現在のチャンク: %d / %d",chunkHudX.load(),chunkHudZ.load());chunkLines[2]=text;
         std::snprintf(text,sizeof(text),"チャンク内: %d / %d",chunkHudInX.load(),chunkHudInZ.load());chunkLines[3]=text;
         std::snprintf(text,sizeof(text),"高さ: %d - %d",chunkHudY.load()-current->chunkBorder.heightBelow,chunkHudY.load()+current->chunkBorder.heightAbove);chunkLines[4]=text;
-        auto const& transform=informationOptions()->hudLayouts.panels[static_cast<unsigned>(HudId::Chunks)];
+        auto const transform=informationOptions()->hudLayouts.panels[static_cast<unsigned>(HudId::Chunks)];
         float const chunkScale=transform.custom?transform.scale:1.f;
         unsigned count=current->chunkBorder.showYCoordinates?5:4;
         float width=0;for(unsigned i=0;i<count;++i)width=std::max(width,ImGui::CalcTextSize(chunkLines[i].c_str()).x*chunkScale);
@@ -2441,11 +2491,14 @@ void notifyPraxisGuiVisibility(bool visible) noexcept {
 void drawChunkHudContent(void* context) noexcept {
     try {
         GuiContextScope contextScope(context);
-        if (sharedFontRequired.load(std::memory_order_acquire) && !sharedLegacyUiFontReady(context)) return;
+        if (sharedFontRequired.load(std::memory_order_acquire) && !sharedLegacyUiFontReady(context)) {
+            tabtps::clearPanelSnapshots();
+            return;
+        }
         LegacyUiScope legacyScope;
         if (informationHudNeeded()) drawInformationHud(context);
         if (blockInfoHudNeeded()) drawBlockInfoHud(context);
-        if (tabtps::tabHudNeeded()) tabtps::drawTabHud(context);
+        tabtps::drawTabHud(context);
         if (effectHudNeeded()) drawEffectHud(context);
         if (debugHudNeeded()) drawDebugHud(context);
         // AppleSkin uses the game HUD texture renderer (AfterUIRenderEvent),
@@ -2453,7 +2506,7 @@ void drawChunkHudContent(void* context) noexcept {
         drawChunkHud(context);
         if (shulkerPreviewNeeded()) drawShulkerPreviewContent(context);
         if (mapHudNeeded()) drawMapHud(context);
-    } catch (...) { logGuiError("Praxis HUD drawing failed"); }
+    } catch (...) { tabtps::clearPanelSnapshots();logGuiError("Praxis HUD drawing failed"); }
 }
 bool chunkHudNeeded() noexcept { return hudNeeded(); }
 

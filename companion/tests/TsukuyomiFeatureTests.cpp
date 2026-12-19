@@ -298,10 +298,27 @@ int main() {
         toggle.sprintToggleKey = toggle.sneakToggleKey;
         toggle.sprintModifiers = toggle.sneakModifiers;
         check(!validToggleSneakSprintOptions(toggle), "identical toggle chords rejected");
+        check(toggleChordAllowed(modifierBits(false,false,false)),
+            "unmodified toggle chord remains available");
+        check(toggleChordAllowed(modifierBits(false,false,true)),
+            "Alt toggle chord remains available");
+        check(!toggleChordAllowed(modifierBits(false,true,false)),
+            "Shift chord cannot toggle and manually override together");
+        check(!toggleChordAllowed(modifierBits(true,false,false)),
+            "Ctrl chord cannot toggle and manually override together");
+        check(!toggleChordAllowed(modifierBits(true,true,false)),
+            "Ctrl+Shift chord is rejected");
         ToggleStates states;
         states.sneak = states.sprint = true;
         states.manualOverride(true, false);
         check(!states.sneak && states.sprint, "manual sneak press returns sneak control to player");
+        ToggleSneakSprintOptions shared;
+        shared.sprintToggleKey=shared.sneakToggleKey;
+        shared.sneakModifiers=0;shared.sprintModifiers=modifierBits(false,false,true);
+        check(validToggleSneakSprintOptions(shared)&&toggleAction(shared,'V',shared.sprintModifiers)==ToggleAction::Sprint
+            &&toggleAction(shared,'V',0)==ToggleAction::Sneak,"shared key routes exact chord before edge consumption");
+        shared.sneakModifiers=anyModifiers;
+        check(toggleAction(shared,'V',shared.sprintModifiers)==ToggleAction::Sprint,"specific chord takes precedence over wildcard");
         check(states.consumeKeyEdge('V', true, 1000), "first Down toggles on");
         check(!states.consumeKeyEdge('V', true, 1100), "repeated Down is ignored");
         check(!states.consumeKeyEdge('V', false, 1120), "KeyUp is not a toggle");

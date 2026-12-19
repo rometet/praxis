@@ -32,7 +32,13 @@ int main() {
     check(stopConfigStorage(),"shutdown drains admitted save and joins");
     check(std::filesystem::file_size(root/"config.json")>0,"atomic destination exists after join");
     check(!queueConfigSave(c,root/"config.json"),"stopped worker rejects admission");
-    check(startConfigStorage(root/"config.json"),"re-enable worker");
+    check(startConfigStorage(root/"config.json",1),"re-enable worker");
+    check(configSaveState(root/"config.json",1)==ConfigSaveState::Saved,"clean loaded revision already persisted");
+    for(unsigned rev=2;rev<=100;++rev)
+        check(queueConfigSave(c,root/"config.json",{}, {},rev),"coalesced revision admitted");
+    check(stopConfigStorage()&&configSaveState(root/"config.json",100)==ConfigSaveState::Saved
+        &&configSaveState(root/"config.json",2)==ConfigSaveState::Unknown,"bounded completion history retains newest save");
+    check(startConfigStorage(root/"config.json"),"restart after revision burst");
     std::ofstream(root/"blocked")<<"owned test blocker";
     check(queueConfigSave(c,root/"blocked/profile.json"),"failed I/O is initially admitted");
     check(wait([&]{return configStorageStatus().find("Unsaved")!=std::string::npos;}),"failure remains owned and visible");

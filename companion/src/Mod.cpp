@@ -7,6 +7,7 @@
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include <Windows.h>
+#include "runtime/LegacyOreUiService.h"
 #include <bcrypt.h>
 #include <array>
 #include <vector>
@@ -180,6 +181,14 @@ public:
             return false;
         }
         deactivateRuntime();
+        try {
+            auto const legacyStatus=runtimeLegacyOreUiStatus();
+            if(legacyStatus.restoreFailed&&self)
+                self->getLogger().error("LegacyOreUI original bundle restoration failed. Recovery record: {}",
+                    legacyStatus.recoveryRecordPath.string());
+        } catch (...) {
+            if(self)self->getLogger().error("LegacyOreUI original bundle restoration failed; inspect the recovery record.");
+        }
         if (!removeNative()) {
             cleanupFailed = true;
             retainModuleOnCleanupFailure();

@@ -9,14 +9,16 @@ Status: **v0.1.7-rc.4 release candidate; binary publication pending CI and prove
 - HUD configuration and per-panel layout editing, profile deletion confirmation, resource-pack search and settings organization.
 - Includes prior Jade-style crosshair information, AutoTool fixes, technical overlays, MiniHUD, and command-key development. Existing experimental opt-in boundaries remain; retired ItemScroller/BEI functions are not advertised as available.
 
+At tick 32 or later, a matching FastBlockPlacement prediction expires (`Expired`). A mismatch is `Rejected` for air and `Replaced` for a different block, as it is from tick 3 onward. A match does not confirm server acceptance.
+
 ## Build
 
-Use VS 2022 Build Tools, Windows SDK, clang-cl compatible with the pinned SDK, xmake and Python. See dependency declarations in xmake.lua (or companion/xmake.lua). The local development build used clang-cl 23.1.4. Clean public dependency resolution and hosted CI still require verification.
+Use VS 2022 Build Tools, Windows SDK, clang-cl compatible with the pinned SDK, xmake and Python. See dependency declarations in companion/xmake.lua. The LLVM bin directory containing clang-cl and llvm-dlltool must be on PATH. The local 2026-12-18 build used clang-cl 23.1.4, resolved LeviLamina 26.60.8 and linked the DLL successfully; hosted CI still requires verification.
 
 ```powershell
 cd companion
 xmake f -p windows -a x64 -m release --target_type=client -y
-xmake b -j 4 PraxisCompanion PraxisCompanionGuiRenderTests PraxisCompanionHotkeyPageTests
+xmake b -j4 PraxisCompanion PraxisCompanionGuiRenderTests PraxisCompanionHotkeyPageTests
 ```
 
 The client uses bedrockdata v26.60.5-client.16; the separate TabTPS server project currently pins LeviLamina 26.60.0. This candidate does not certify a new server release.

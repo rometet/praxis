@@ -82,6 +82,51 @@ void testHudOrganization() {
     context->NavNextActivateId=cardDetail->GetID("設計図HUDの配置");context->NavNextActivateFlags=ImGuiActivateFlags_None;
     navigationFrame(context);navigationFrame(context);
     check(legacyGuiState.selected==-9&&hudLayoutTestSelectedTarget==6,"Schematic detail opens the exact foreign layout panel");
+    auto activateHud=[&](char const* label) {
+        content=activeWindow(context,"##praxis_content");ImGui::FocusWindow(content);
+        ImGui::SetFocusID(content->GetID(label),content);key(ImGuiKey_Enter);
+    };
+    // Inject only the second foreign panel failure. The local save succeeds,
+    // panel 0 is committed, panel 1 stays dirty, and retry writes only panel 1.
+    usabilityForeignLayoutWriteCalls=0;usabilityForeignLayoutFailWriteCall=2;
+    testUpdateResult=true;testFlushResult=true;
+    activateHud("全体を初期化");activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==2&&hudLayoutTestDirty,
+        "second LHolo panel failure retains the dirty draft");
+    check(hudLayoutTestSaveStatus.find("材料")!=std::string::npos
+        &&hudLayoutTestSaveStatus.find("保持")!=std::string::npos,
+        "panel failure names Materials and preserved draft");
+    usabilityForeignLayoutFailWriteCall=0;activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==3&&!hudLayoutTestDirty,
+        "retry writes only the failed LHolo panel");
+    // A disk-only failure must not write either foreign panel. Memory may have
+    // changed, but the local and foreign drafts remain retryable.
+    usabilityForeignLayoutWriteCalls=0;testFlushResult=false;
+    activateHud("全体を初期化");activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==0&&hudLayoutTestDirty
+        &&hudLayoutTestSaveStatus.find("ディスク保存に失敗")!=std::string::npos,
+        "disk failure is distinct from memory apply and blocks foreign writes");
+    testFlushResult=true;activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==2&&!hudLayoutTestDirty,
+        "disk failure retry saves local and both dirty foreign panels");
+    usabilityForeignLayoutWriteCalls=0;
+    activateHud("全体を初期化");++testProfile;activateHud("保存");
+    check(hudLayoutTestDirty&&!usabilityForeignLayoutWriteCalls&&hudLayoutTestSaveStatus.find("プロファイル")!=std::string::npos,
+        "different profile rejects stale draft even at the same revision");
+    activateHud("読込み");activateHud("全体を初期化");++testRevision;activateHud("保存");
+    check(hudLayoutTestDirty&&!usabilityForeignLayoutWriteCalls&&hudLayoutTestSaveStatus.find("読込み")!=std::string::npos,
+        "same profile rejects obsolete draft revision");
+    activateHud("読込み");
+    // Revision/update rejection likewise leaves every foreign panel untouched.
+    usabilityForeignLayoutWriteCalls=0;testUpdateResult=false;
+    activateHud("全体を初期化");activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==0&&hudLayoutTestDirty
+        &&hudLayoutTestSaveStatus.find("拒否")!=std::string::npos,
+        "Praxis revision rejection preserves local and foreign drafts");
+    testUpdateResult=true;activateHud("保存");
+    check(usabilityForeignLayoutWriteCalls==2&&!hudLayoutTestDirty,
+        "accepted retry after revision rejection completes both panels");
+    usabilityForeignLayoutWriteCalls=0;usabilityForeignLayoutFailWriteCall=0;
     unifiedHotkeyTestApi={};navigationFrame(context);
     hudLayoutTargetRequest=10;navigationFrame(context);
     check(hudLayoutTestSelectedTarget==10,"Boss Bar route works without LHolo");

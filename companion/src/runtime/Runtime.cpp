@@ -1,5 +1,5 @@
 #include "runtime/Runtime.h"
-#include "runtime/LegacyOreUiPatch.h"
+#include "runtime/LegacyOreUiService.h"
 #include "platform/EffectPatches.h"
 #include "runtime/ConfigStorage.h"
 #include "platform/FlexiblePlacement.h"
@@ -37,6 +37,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <cctype>
 #include <fstream>
 
@@ -55,6 +56,7 @@ bool previousMapKeyDown{};
 std::array<bool, map::mapActionCount> previousMapActionKeyDown{};
 bool configDirty{};
 std::uint64_t configRevision{};
+std::uint64_t profileGeneration{};
 std::chrono::steady_clock::time_point configChangedAt{};
 // CommandKeys is applied from the same persisted RuntimeConfig document. The
 // last applied copy prevents reconfiguring the scheduler every frame while the
@@ -169,9 +171,13 @@ bool flushConfigLocked() {
     if (!configDirty) return true;
     saveActiveShapeWorldLocked();
     (void)flushShapeWorldLocked();
-    if (configPath.empty() || !queueConfigSave(config, configPath,configSourceDocument,configEdits)) return false;
-    configDirty = false;
-    return true;
+    bool const queued=!configPath.empty()&&queueConfigSave(config,configPath,
+        configSourceDocument,configEdits,configRevision);
+    if(queued)configDirty=false;
+    // If this save supersedes a revision awaited by the HBUI worker, move
+    // that wait to the newest revision instead of leaving it stuck.
+    notifyLegacyOreUiConfigSave(configRevision,queued);
+    return queued;
 }
 
 bool validProfileName(std::string const& name) {
@@ -306,11 +312,8 @@ void pollModuleKeybinds(bool dispatch) {
 
 void applyStorageCompletionLocked() {
     if (auto loaded=takeLoadedProfile(); loaded && loaded->requestRevision==configRevision) {
-        if(loaded->config.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
-           !syncLegacyOreUi(loaded->config.guiStyle.legacyPlayScreen)){
-            loaded->config.guiStyle.legacyPlayScreen=config.guiStyle.legacyPlayScreen;
-            logGuiInfo("LegacyOreUI: profile change rejected, bundle missing or modified");
-        }
+        bool const legacyChanged=loaded->config.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen;
+        ++profileGeneration;
         config=std::move(loaded->config);
         configSourceDocument=std::move(loaded->sourceDocument);
         configEdits={};
@@ -318,6 +321,10 @@ void applyStorageCompletionLocked() {
         ++configRevision;
         configDirty=true;
         configChangedAt=std::chrono::steady_clock::now();
+        if(legacyChanged) {
+            bool const queued=flushConfigLocked();
+            requestLegacyOreUiApplication(config.guiStyle.legacyPlayScreen,configRevision,queued);
+        }
     }
 }
 
@@ -416,12 +423,12 @@ bool loadRuntimeConfig(std::filesystem::path const& path) {
         std::ofstream output(temporary,std::ios::binary|std::ios::trunc);output<<saved;output.close();
         if(!output || !MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
     }
+    ++profileGeneration;
     config = candidate;
-    if(!syncLegacyOreUi(config.guiStyle.legacyPlayScreen))
-        logGuiInfo("LegacyOreUI: bundle unavailable or modified; no file changed");
+    ++configRevision;
     configSourceDocument=*content;
     configEdits={};
-    configPath = path;
+    configPath = std::filesystem::absolute(path);
     commandKeysApplied=false;
     shapeWorldRegistry.clear();
     shapeWorldLoaded = false;
@@ -430,7 +437,7 @@ bool loadRuntimeConfig(std::filesystem::path const& path) {
     activeShapeWorldLabel.clear();
     shapeWorldStoreUnavailable = false;
     configureInformationRuntime(config.informationOptions);
-    if (!startConfigStorage(std::filesystem::absolute(path))) return false;
+    if (!startConfigStorage(configPath,sourceVersion==1?0:configRevision)) return false;
     // The v1 migration uses the same owned atomic writer as later edits.
     configDirty = sourceVersion == 1;
     configChangedAt = std::chrono::steady_clock::now();
@@ -446,16 +453,13 @@ RuntimeConfig runtimeConfigSnapshot() {
 RuntimeConfigView runtimeConfigView() {
     std::lock_guard lock(serviceMutex);
     if(active)applyStorageCompletionLocked();
-    return {config,configRevision};
+    return {config,configRevision,profileGeneration};
 }
 
 bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t expectedRevision,std::uint32_t bindingEdits) {
     std::lock_guard lock(serviceMutex);
     if(!active||configPath.empty()||configRevision!=expectedRevision||!validRuntimeConfig(next))return false;
-    if(next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
-       !syncLegacyOreUi(next.guiStyle.legacyPlayScreen)){
-        logGuiInfo("LegacyOreUI: setting rejected; bundle unavailable or modified");return false;
-    }
+    bool const legacyChanged=next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen;
     recordProfileEdits(configEdits,ll::reflection::serialize<ConfigJson>(config).value(),
         ll::reflection::serialize<ConfigJson>(next).value());
     // Explicit Clear/Reset may leave a value unchanged. Claim these slots only
@@ -464,16 +468,17 @@ bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t expec
     configEdits.modifiers|=bindingEdits&ownedFeatureSlotMask;
     config=next;configureInformationRuntime(config.informationOptions);
     ++configRevision;configDirty=true;configChangedAt=std::chrono::steady_clock::now();
+    if(legacyChanged) {
+        bool const queued=flushConfigLocked();
+        requestLegacyOreUiApplication(config.guiStyle.legacyPlayScreen,configRevision,queued);
+    }
     return true;
 }
 
 bool updateRuntimeConfig(RuntimeConfig const& next) {
     std::lock_guard lock(serviceMutex);
     if (!active || configPath.empty() || !validRuntimeConfig(next)) return false;
-    if(next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen &&
-       !syncLegacyOreUi(next.guiStyle.legacyPlayScreen)){
-        logGuiInfo("LegacyOreUI: setting rejected; bundle unavailable or modified");return false;
-    }
+    bool const legacyChanged=next.guiStyle.legacyPlayScreen!=config.guiStyle.legacyPlayScreen;
     recordProfileEdits(configEdits,ll::reflection::serialize<ConfigJson>(config).value(),
         ll::reflection::serialize<ConfigJson>(next).value());
     config = next;
@@ -481,12 +486,57 @@ bool updateRuntimeConfig(RuntimeConfig const& next) {
     ++configRevision;
     configDirty = true;
     configChangedAt = std::chrono::steady_clock::now();
+    if(legacyChanged) {
+        bool const queued=flushConfigLocked();
+        requestLegacyOreUiApplication(config.guiStyle.legacyPlayScreen,configRevision,queued);
+    }
     return true;
 }
 
 bool flushRuntimeConfig() noexcept {
-    std::lock_guard lock(serviceMutex);
-    return flushConfigLocked();
+    try {
+        std::lock_guard lock(serviceMutex);
+        return flushConfigLocked();
+    } catch (...) { return false; }
+}
+
+bool flushRuntimeConfigAndWait(std::uint64_t revision,unsigned timeoutMs) noexcept {
+    try {
+        std::filesystem::path path;
+        {
+            std::lock_guard lock(serviceMutex);
+            if(!active||configPath.empty()||configRevision!=revision)return false;
+            if(!flushConfigLocked()&&configDirty)return false;
+            path=configPath;
+        }
+        auto const deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
+        for(;;) {
+            auto const state=configSaveState(path,revision);
+            if(state==ConfigSaveState::Saved)return true;
+            // Failed saves stay owned by ConfigStorage for background retry.
+            // The explicit UI operation reports that disk completion did not
+            // happen; it must not claim success from queue admission.
+            if(state==ConfigSaveState::Failed||state==ConfigSaveState::Superseded
+                ||state==ConfigSaveState::Unknown)return false;
+            if(std::chrono::steady_clock::now()>=deadline)return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    } catch (...) { return false; }
+}
+
+LegacyOreUiStatusSnapshot runtimeLegacyOreUiStatus() {
+    return legacyOreUiStatus();
+}
+
+bool retryLegacyOreUiApplication() noexcept {
+    try {
+        std::lock_guard lock(serviceMutex);
+        if(!active||configPath.empty()||legacyOreUiStatus().phase==LegacyOreUiApplyPhase::Disabled)
+            return false;
+        bool const queued=flushConfigLocked();
+        requestLegacyOreUiApplication(config.guiStyle.legacyPlayScreen,configRevision,queued);
+        return true;
+    } catch (...) { return false; }
 }
 
 std::vector<std::string> listRuntimeProfiles() { return cachedProfileNames(); }
@@ -534,6 +584,10 @@ void activateRuntime() {
         logGuiInfo("Death log persistence worker unavailable; dedicated death log disabled");
     active = true;
     runtimeReady = true;
+    auto const bundlePath=legacyOreUiPathFromModule();
+    if(bundlePath.empty()||!startLegacyOreUiService(std::filesystem::absolute(configPath),
+        bundlePath,config.guiStyle.legacyPlayScreen))
+        logGuiError("LegacyOreUI: apply worker unavailable; no file changed");
     }
     setMapActionDispatcherAvailable(true);
     // Selection waits for the first UI frame, after initial mod enable.
@@ -542,36 +596,51 @@ void activateRuntime() {
 void deactivateRuntime() noexcept {
     requestCameraCandidateReset();
     cancelUnifiedHotkeyCapture();
-    std::lock_guard lock(serviceMutex);
-    flushConfigLocked();
-    leaveShapeWorldLocked();
-    active = false;
-    runtimeReady=false;
-    stopDeathLog();
-    resetGameplayRuntime();
-    expireWeatherChangerDiagnostics();
-    configureInformationRuntime(InformationOptions{});
-    retireMap();
-    resetInformationRuntime();
-    worldGeneration.fetch_add(1);
-    observedPlayer = nullptr;
-    observedDimension = nullptr;
-    chunkHudPlayerSeen = false;
-    zoomState.reset();
-    previousZoomUpdate = previousMouseUpdate = {};
-    previousModuleKeyDown.fill(false);
-    previousMapKeyDown = false;
-    previousMapActionKeyDown.fill(false);
-    resetFullbrightReadiness();
-    clearWorldOverlays();
-    publishedSettings.store(disabledSettings, std::memory_order_release);
-    inputAllowed = false;
-    runtimeReady = false;
-    zoomHeld = false;
-    zoomFactor = 1.0f;
-    frameHudNeeded = false;
-    Renderer::get().setGuiOpen(false);
-    setMapActionDispatcherAvailable(false);
+    {
+        std::lock_guard lock(serviceMutex);
+        active = false;
+        runtimeReady=false;
+        (void)flushConfigLocked();
+        leaveShapeWorldLocked();
+        stopDeathLog();
+        resetGameplayRuntime();
+        expireWeatherChangerDiagnostics();
+        configureInformationRuntime(InformationOptions{});
+        retireMap();
+        resetInformationRuntime();
+        worldGeneration.fetch_add(1);
+        observedPlayer = nullptr;
+        observedDimension = nullptr;
+        chunkHudPlayerSeen = false;
+        zoomState.reset();
+        previousZoomUpdate = previousMouseUpdate = {};
+        previousModuleKeyDown.fill(false);
+        previousMapKeyDown = false;
+        previousMapActionKeyDown.fill(false);
+        resetFullbrightReadiness();
+        clearWorldOverlays();
+        publishedSettings.store(disabledSettings, std::memory_order_release);
+        inputAllowed = false;
+        zoomHeld = false;
+        zoomFactor = 1.0f;
+        frameHudNeeded = false;
+        Renderer::get().setGuiOpen(false);
+        setMapActionDispatcherAvailable(false);
+    }
+    // Bundle and config file I/O must not run while holding serviceMutex.
+    try {
+        bool const restored=stopLegacyOreUiService();
+        auto const status=legacyOreUiStatus();
+        if(!restored)logGuiError("LegacyOreUI: original bundle restoration failed");
+        if(status.recoveryRecordFailed)
+            logGuiError("LegacyOreUI: recovery record write failed. The record may be missing or outdated.");
+        else if(!restored&&!status.recoveryRecordPath.empty())
+            logGuiError(("LegacyOreUI recovery record: "+status.recoveryRecordPath.string()).c_str());
+    } catch (...) { logGuiError("LegacyOreUI: original bundle restoration failed"); }
+    try {
+        if(!stopConfigStorage())
+            logGuiError("Configuration save is still pending after storage shutdown; pending files were retained");
+    } catch (...) { logGuiError("Configuration storage shutdown failed"); }
 }
 
 void updateWorld(LocalPlayer& player) {

@@ -87,7 +87,7 @@ jobs:
         shell: pwsh
         working-directory: companion
         run: |
-          xmake b -j 4 PraxisCompanion
+          xmake b -j4 PraxisCompanion
           if ($LASTEXITCODE -ne 0) {
             $failedExit = $LASTEXITCODE
             Write-Host 'Dependency configuration failed. Collecting package build diagnostics:'
@@ -102,16 +102,37 @@ jobs:
           if (-not (Test-Path 'build\windows\x64\release\PraxisCompanion.dll')) {
             throw 'DLL was not produced'
           }
-      - name: Build and run GUI and hotkey tests
+      - name: Build and run audited regression tests
         shell: pwsh
         working-directory: companion
         run: |
-          xmake b -j 4 PraxisCompanionGuiRenderTests PraxisCompanionHotkeyPageTests
+          $tests = @(
+            'PraxisCompanionFastClickTests',
+            'PraxisCompanionTsukuyomiFeatureTests',
+            'PraxisCompanionRuntimeTests',
+            'PraxisCompanionConfigStorageTests',
+            'PraxisCompanionConfigMigrationTests',
+            'PraxisCompanionProfileOwnershipTests',
+            'PraxisCompanionLholoFlexiblePlacementAbiTests',
+            'PraxisCompanionFlexiblePlacementTests',
+            'PraxisCompanionHotkeyPageTests',
+            'PraxisCompanionHotkeyModifierTests',
+            'PraxisCompanionHudLayoutHotkeyTests',
+            'PraxisCompanionLegacyOreUiServiceTests',
+            'PraxisCompanionGuiRenderTests',
+            'PraxisCompanionTabTpsDisplayPolicyTests',
+            'PraxisCompanionTabTpsLayoutSnapshotTests',
+            'PraxisCompanionTabTpsSourcePortTests',
+            'PraxisCompanionTabTpsProtocolTests',
+            'PraxisCompanionTabTpsServerSamplerTests'
+          )
+          xmake b -j4 @tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\build\windows\x64\release\PraxisCompanionGuiRenderTests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & .\build\windows\x64\release\PraxisCompanionHotkeyPageTests.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in $tests) {
+            Write-Host "RUN $test"
+            & ".\build\windows\x64\release\$test.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Show DLL checksum
         shell: pwsh
         run: |

@@ -68,13 +68,14 @@ checksums are provided with each release.
 
 ## Installation
 
-1. Fully exit Minecraft. Back up the existing PraxisCompanion folder, especially its settings.
-2. Install Minecraft Bedrock for Windows 1.26.60.05 with compatible LeviLamina Client 26.60.0.
-3. Download the client Windows x64 ZIP for v0.1.7-rc.3 from GitHub Releases.
-4. Extract its PraxisCompanion folder into the corresponding version's mods directory. Preserve your existing config/config.json, worlds and packs.
-5. Start Minecraft and press **F10**. Install a compatible LHolo separately to use FlexiblePlacement.
+The v0.1.7-rc.4 tree is an unreleased source candidate; these source changes do not publish a new ZIP. Follow [Source build](SOURCE_BUILD.md) to produce the package locally.
 
-The release contains the binary SHA-256, immutable source commit and source tag in BUILD_INFO.json and the packaged README.
+1. Fully exit Minecraft. Back up the existing PraxisCompanion folder, especially its settings.
+2. Install Minecraft Bedrock for Windows 1.26.60.05 with the exact compatible LeviLamina Client 26.60.8 runtime required by the candidate.
+3. Build the candidate and install the generated `companion/bin/PraxisCompanion` folder into the corresponding version's mods directory. Preserve your existing `config/config.json`, worlds and packs.
+4. Start Minecraft and press **F10**. Install a compatible LHolo separately to use FlexiblePlacement.
+
+The previously published v0.1.7-rc.3 package uses LeviLamina Client 26.60.0. Do not mix that package or its runtime with the rc.4 candidate. Published releases must identify the binary SHA-256, immutable source commit and source tag in BUILD_INFO.json and the packaged README.
 
 [Source build](SOURCE_BUILD.md) · [Release policy](RELEASE_POLICY.md) · [Changelog](CHANGELOG.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
