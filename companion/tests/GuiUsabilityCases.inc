@@ -8,17 +8,26 @@
 // the engine-reserved F10/F11 exactly like the real writeHotkey.
 std::array<HudControlHotkeyV1,18> usabilityForeignKeys{};
 unsigned usabilityForeignWrites{},usabilityForeignLastId{},usabilityForeignLastModifiers{};
+unsigned usabilityForeignWriteCalls{},usabilityForeignFailWriteCall{},usabilityForeignFailRollbackWriteCall{};
 uint32_t __cdecl usabilityForeignCount(){return 18;}
 uint32_t __cdecl usabilityForeignRead(uint32_t id,HudControlHotkeyV1* out){
     if(id>=18||!out||out->size!=sizeof(*out))return 0;*out=usabilityForeignKeys[id];return 1;
 }
 uint32_t __cdecl usabilityForeignWrite(uint32_t id,uint32_t key,uint32_t modifiers,uint32_t operation){
     if(id>=18||key>255||modifiers>7||operation>2||key==0x79||key==0x7A)return 0;
+    ++usabilityForeignWriteCalls;
+    if((usabilityForeignFailWriteCall&&usabilityForeignWriteCalls==usabilityForeignFailWriteCall)
+        ||(usabilityForeignFailRollbackWriteCall&&usabilityForeignWriteCalls==usabilityForeignFailRollbackWriteCall))return 0;
     ++usabilityForeignWrites;usabilityForeignLastId=id;usabilityForeignLastModifiers=modifiers;
     usabilityForeignKeys[id].key=operation==0?key:0;usabilityForeignKeys[id].modifiers=operation==0?modifiers:0;return 1;
 }
 uint32_t __cdecl usabilityForeignReadLayout(uint32_t id,HudControlLayoutV1* out){if(id>1||!out)return 0;*out={sizeof(*out),id,0,0,0,0,1};return 1;}
-uint32_t __cdecl usabilityForeignWriteLayout(HudControlLayoutV1 const*,uint32_t){return 1;}
+unsigned usabilityForeignLayoutWriteCalls{},usabilityForeignLayoutFailWriteCall{};
+uint32_t __cdecl usabilityForeignWriteLayout(HudControlLayoutV1 const* layout,uint32_t){
+    if(!layout||layout->id>1)return 0;
+    ++usabilityForeignLayoutWriteCalls;
+    return usabilityForeignLayoutFailWriteCall&&usabilityForeignLayoutWriteCalls==usabilityForeignLayoutFailWriteCall?0:1;
+}
 void testGuiOpeningAndHotkeys() {
     auto* context=ImGui::CreateContext();auto& io=ImGui::GetIO();
     io.IniFilename=nullptr;io.LogFilename=nullptr;io.DisplaySize={1280,720};io.DeltaTime=1.f/60.f;
@@ -160,6 +169,63 @@ void testGuiOpeningAndHotkeys() {
           "read-only feature page still reports a real chord conflict");
     testConfig.zoomKey='C';testConfig.zoomModifiers=8;
     legacyGuiState.selected=-1;frame();frame();
+    {
+        auto const beforeConfig=testConfig;
+        auto const beforeForeign=usabilityForeignKeys;
+        std::uint32_t edits{};
+        usabilityForeignWriteCalls=0;
+        testMapKeys[0]='Z';
+        unifiedHotkeyTestApi.read_hotkey=[](uint32_t id,HudControlHotkeyV1* row)->uint32_t{
+            return id==1?0:usabilityForeignRead(id,row);
+        };
+        check(!unifiedHotkeyTestResetAll(testConfig,edits)&&!usabilityForeignWriteCalls&&!edits,
+            "incomplete LHolo read blocks reset before writes");
+        unifiedHotkeyTestApi.read_hotkey=usabilityForeignRead;
+        check(!unifiedHotkeyTestResetAll(testConfig,edits,[]{return false;})&&!edits
+            &&usabilityForeignWriteCalls==36&&testMapKeys[0]=='Z'&&testConfig.keybinds==beforeConfig.keybinds
+            &&unifiedHotkeyTestResetStatus.find("拒否")!=std::string::npos,
+            "revision refusal compensates external reset and reports failure");
+        testMapKeys={};
+        std::uint32_t const beforeEdits=0x12345678u;
+        std::uint32_t resetEdits=beforeEdits;
+        usabilityForeignWriteCalls=0;usabilityForeignFailWriteCall=2;
+        check(!unifiedHotkeyTestResetAll(testConfig,resetEdits),"reset-all reports an attempted partial apply");
+        check(resetEdits==beforeEdits,"failed reset-all restores the original edit mask");
+        check(testConfig.keybinds==beforeConfig.keybinds&&testConfig.keybindModifiers==beforeConfig.keybindModifiers,
+            "failed reset-all restores every local and unknown future binding");
+        bool foreignRestored=true;
+        for(unsigned id=0;id<18;++id)foreignRestored=foreignRestored
+            &&usabilityForeignKeys[id].key==beforeForeign[id].key
+            &&usabilityForeignKeys[id].modifiers==beforeForeign[id].modifiers;
+        check(foreignRestored,"second foreign write failure rolls back every other LHolo key");
+        check(unifiedHotkeyTestResetStatus.find("初期化に失敗")!=std::string::npos,
+            "reset-all names the partial failure instead of reporting success");
+        usabilityForeignFailWriteCall=0;usabilityForeignWriteCalls=0;
+    }
+    {
+        // Fail the second initial LHolo write, then fail the first compensating
+        // write (call 19). The UI must name both failures and must not claim
+        // that every external value was restored.
+        usabilityForeignKeys[17].key='R';usabilityForeignKeys[17].modifiers=1;
+        auto const beforeConfig=testConfig;
+        std::uint32_t resetEdits=0x12345678u;
+        usabilityForeignWriteCalls=0;usabilityForeignFailWriteCall=2;
+        usabilityForeignFailRollbackWriteCall=19;
+        check(!unifiedHotkeyTestResetAll(testConfig,resetEdits),"reset-all reports a rollback failure");
+        check(usabilityForeignWriteCalls==35,"failure injection reaches the first rollback write");
+        check(resetEdits==0x12345678u&&testConfig.keybinds==beforeConfig.keybinds
+            &&testConfig.keybindModifiers==beforeConfig.keybindModifiers,
+            "rollback failure still restores every local and unknown future binding");
+        check(usabilityForeignKeys[17].key==0&&usabilityForeignKeys[17].modifiers==0,
+            "failed compensating write leaves the injected LHolo value unrestored");
+        check(unifiedHotkeyTestResetStatus.find("左へ移動")!=std::string::npos
+            &&unifiedHotkeyTestResetStatus.find("ロールバックにも失敗")!=std::string::npos
+            &&unifiedHotkeyTestResetStatus.find("範囲設置の切替")!=std::string::npos
+            &&unifiedHotkeyTestResetStatus.find("適用済み項目を元へ戻しました")==std::string::npos,
+            "rollback failure names both items and never claims full restoration");
+        usabilityForeignFailWriteCall=0;usabilityForeignFailRollbackWriteCall=0;
+        usabilityForeignWriteCalls=0;
+    }
     unifiedHotkeyTestApi={};notifyPraxisGuiVisibility(false);frame();
     std::printf("UI usability: shared/standalone open, internal routes, dedicated-page Assign/Clear/Reset, controlless feature pages, conflicts, Ctrl, Esc, reserved keys, ownership and unknown slot PASS\n");
     ImGui::DestroyContext(context);

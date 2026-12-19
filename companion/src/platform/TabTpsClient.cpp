@@ -16,7 +16,6 @@ namespace {
 std::mutex telemetryMutex;
 source::Receiver receiver;
 std::uint64_t activeGeneration{};
-
 struct SamplePacketV2 final : ll::network::PacketBase<SamplePacketV2> {
     static constexpr std::string_view CustomPacketId{source::packetId};
     static constexpr uint PacketVersion{source::packetVersion};
@@ -78,8 +77,11 @@ LiveView liveView(std::uint64_t nowMs) noexcept {
     return result;
 }
 void resetLiveView() noexcept {
-    std::lock_guard lock(telemetryMutex);
-    activeGeneration=worldGeneration.load(std::memory_order_acquire);
-    receiver.reset(activeGeneration);
+    {
+        std::lock_guard lock(telemetryMutex);
+        activeGeneration=worldGeneration.load(std::memory_order_acquire);
+        receiver.reset(activeGeneration);
+    }
+    clearPanelSnapshots();
 }
 } // namespace praxis::companion::tabtps

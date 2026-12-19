@@ -1,14 +1,24 @@
 #pragma once
 #include "core/RuntimePolicy.h"
+#include <functional>
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
 #include "api/HudControlApi.h"
+#include "core/TabTpsLayoutSnapshot.h"
 #include <array>
 #include <string>
 #include <vector>
 #endif
 namespace praxis::companion {
-void drawHudLayoutEditor(RuntimeConfig&,bool&,int requestedTarget=-1);
-void drawUnifiedHotkeys(RuntimeConfig&,bool&,std::uint32_t& bindingEdits);
+enum class HudLayoutSaveResult { Saved, Rejected, MemoryOnly };
+using HudLayoutSaveCallback=std::function<HudLayoutSaveResult(RuntimeConfig const&)>;
+struct HudDraftOwner {
+    std::uint64_t revision{},profile{};
+    bool operator==(HudDraftOwner const&) const = default;
+};
+using BindingCommit=std::function<bool()>;
+void drawHudLayoutEditor(RuntimeConfig&,bool&,int requestedTarget,HudLayoutSaveCallback const& save,HudDraftOwner owner={},
+    std::function<HudDraftOwner()> const& currentOwner={});
+void drawUnifiedHotkeys(RuntimeConfig&,bool&,std::uint32_t& bindingEdits,BindingCommit const& commit={});
 // Feature detail pages report their stored shortcut read-only. Key assignment
 // is centralized on the dedicated hotkey page (drawUnifiedHotkeys); these two
 // entrypoints render no assign/clear/reset controls and never write a binding.
@@ -55,9 +65,15 @@ extern std::array<float,4> unifiedHotkeyHeaderProbe;
 extern std::array<float,2> unifiedHotkeyFilterClearProbe;
 extern unsigned hudLayoutTestTargetCount;
 extern int hudLayoutTestSelectedTarget;
+extern std::string hudLayoutTestSaveStatus;
+extern bool hudLayoutTestDirty;
+extern std::array<HudRect,11> hudLayoutTestPanelRects;
+extern std::array<bool,11> hudLayoutTestSnapshotRects;
+extern std::string unifiedHotkeyTestResetStatus;
 bool unifiedHotkeyTestCapturing() noexcept;
 // Applies a binding through the production setBinding path (headless tests).
 bool unifiedHotkeyTestApplyBinding(RuntimeConfig&,int group,int id,unsigned key,
     unsigned modifiers,unsigned operation,std::uint32_t& bindingEdits);
+bool unifiedHotkeyTestResetAll(RuntimeConfig&,std::uint32_t& bindingEdits,BindingCommit const& commit={});
 #endif
 }

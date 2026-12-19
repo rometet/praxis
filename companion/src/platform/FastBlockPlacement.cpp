@@ -371,28 +371,43 @@ LL_TYPE_INSTANCE_HOOK(FastPlacementContinueHook,ll::memory::HookPriority::Normal
     float const trialScale=fastPlacementTrialScale(
         static_cast<float>(originalDelay.count()),static_cast<float>(trialDelay.count()));
     delay=trialDelay;
-    mLastBuildTime.get()=std::chrono::steady_clock::now()-trialDelay;
+    auto const forcedBuildClock=std::chrono::steady_clock::now()-trialDelay;
+    mLastBuildTime.get()=forcedBuildClock;
     try {vanillaWithScale(buildDelayScale*trialScale);}
-    catch (...) {delay=originalDelay;mLastBuildTime.get()=beforeBuildClock;throw;}
+    catch (...) {
+        delay=originalDelay;
+        auto const afterException=mLastBuildTime.get();
+        if(!fastPlacementNativeClockMoved(beforeBuildClock,forcedBuildClock,afterException))
+            mLastBuildTime.get()=beforeBuildClock;
+        throw;
+    }
     auto const nativeDelayAfter=delay;
     auto const afterBuildClock=mLastBuildTime.get();
     delay=originalDelay;
+    bool const nativeClockMoved=fastPlacementNativeClockMoved(
+        beforeBuildClock,forcedBuildClock,afterBuildClock);
     bool const lastBuiltMoved=buildContext.mHasLastBuiltPosition
         && (!hadLastBuilt || beforeLastBuilt!=buildContext.mLastBuiltBlockPosition.get());
     bool const destinationOccupied=!region.getBlock(target).isAir();
     bool const nativeEffect=fastPlacementNativeEffectDetailed(
-        afterBuildClock!=beforeBuildClock,destinationOccupied,lastBuiltMoved);
+        nativeClockMoved,destinationOccupied,lastBuiltMoved);
     // The callback may only update BuildContext and leave the clock alone. A
     // forced clock must never leak into vanilla ticks: if the native call did
     // not update it, restore the previous value on a no-op and set it to the
     // actual placement time on success (never leave a stale past timestamp).
-    if(afterBuildClock==beforeBuildClock)
-        mLastBuildTime.get()=nativeEffect
-            ?std::chrono::steady_clock::time_point{std::chrono::steady_clock::now()}
-            :beforeBuildClock;
+    switch(fastPlacementClockRestore(nativeClockMoved,nativeEffect)) {
+    case FastPlacementClockRestore::PreserveNative:
+        break;
+    case FastPlacementClockRestore::RestoreOriginal:
+        mLastBuildTime.get()=beforeBuildClock;
+        break;
+    case FastPlacementClockRestore::SetNow:
+        mLastBuildTime.get()=std::chrono::steady_clock::now();
+        break;
+    }
     if(remote) {
         ++remoteNativeTrialCount;
-        if(afterBuildClock!=beforeBuildClock)
+        if(nativeClockMoved)
             ++remoteNativeBuildClockMoved;
         if(lastBuiltMoved) ++remoteNativeLastBuiltMoves;
         if(nativeDelayAfter!=trialDelay)
@@ -651,28 +666,26 @@ void tickFastBlockPlacement(LocalPlayer& player) noexcept {
         for(std::size_t i=0;i<pendingCount;) {
             auto& check=pending[i];
             auto const currentType=region.getBlock(check.target).getTypeName();
-            if(currentType==check.predictedType) {
-                // Confirmed client-side placement; reset the rejection streak.
-                remoteConsecutiveMisses.store(0,std::memory_order_relaxed);
-                pending[i]=std::move(pending[--pendingCount]);
+            auto const elapsed=tick>check.firstTick?tick-check.firstTick:0;
+            auto const disposition=fastPlacementPredictionDisposition(
+                elapsed,currentType==check.predictedType,region.getBlock(check.target).isAir());
+            if(disposition==FastPlacementPredictionDisposition::Pending
+                || disposition==FastPlacementPredictionDisposition::Matching) {
+                // Matching is only the client prediction, not a server ACK.
+                // Keep it for the full bounded window so a later correction
+                // cannot be hidden by deleting the pending entry immediately.
+                ++i;
                 continue;
             }
-            if(tick>check.firstTick && tick-check.firstTick>=3) {
-                if(region.getBlock(check.target).isAir()) {
-                    // Still air after the client prediction window: a missed or
-                    // server-rejected placement, not a stale hit while moving.
-                    auto const misses=remoteConsecutiveMisses.fetch_add(1,std::memory_order_acq_rel)+1;
-                    remoteLastMissTick.store(tick,std::memory_order_release);
-                    if(misses>=3) tripped=true;
-                }
-                // A different non-air block is an ordinary user/world change;
-                // drop the prediction without blaming the server.
-                pending[i]=std::move(pending[--pendingCount]);
-                continue;
+            if(disposition==FastPlacementPredictionDisposition::Rejected) {
+                // Still air after the client prediction window counts once.
+                auto const misses=remoteConsecutiveMisses.fetch_add(1,std::memory_order_acq_rel)+1;
+                remoteLastMissTick.store(tick,std::memory_order_release);
+                if(misses>=3) tripped=true;
             }
-            if(tick>check.firstTick && tick-check.firstTick>=32) {
-                pending[i]=std::move(pending[--pendingCount]);
-            } else ++i;
+            // Rejected, Replaced and Expired all retire this observation.
+            // A different non-air block is not blamed on the server.
+            pending[i]=std::move(pending[--pendingCount]);
         }
         auto const lastMiss=remoteLastMissTick.load(std::memory_order_acquire);
         if(tripped && !(lastMiss && tick>lastMiss && tick-lastMiss>120)) {

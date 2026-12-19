@@ -14,7 +14,13 @@ enum StatusBits : std::uint32_t {
     EasyPlaceOwnsPlacement = 1u << 0,
     ManualOwnsPlacement    = 1u << 1,
     RangeOwnsPlacement     = 1u << 2,
+    ProPlaceOwnsPlacement  = 1u << 3,
+    RotationDeliveryUnavailable = 1u << 4,
+    StatusUnknown          = 1u << 31,
 };
+
+inline constexpr std::uint32_t kOwnershipStatusMask =
+    EasyPlaceOwnsPlacement | ManualOwnsPlacement | RangeOwnsPlacement | ProPlaceOwnsPlacement;
 
 enum QueueResult : std::uint32_t {
     QueueRejected = 0,
@@ -98,6 +104,13 @@ struct FlexiblePlacementStatusV2 {
 
 static_assert(std::is_standard_layout_v<FlexiblePlacementStatusV2>);
 static_assert(sizeof(FlexiblePlacementStatusV2) == 40);
+
+[[nodiscard]] constexpr bool statusRequiresFailClosed(FlexiblePlacementStatusV2 const& s) noexcept {
+    return s.version!=kVersion2 || s.reserved!=0 || (s.statusBits&~kOwnershipStatusMask)!=0;
+}
+[[nodiscard]] constexpr bool statusReportsOwnership(FlexiblePlacementStatusV2 const& s) noexcept {
+    return !statusRequiresFailClosed(s) && (s.statusBits&kOwnershipStatusMask)!=0;
+}
 
 enum OwnerStatusBits : std::uint32_t {
     OwnerFeatureEnabled = 1u << 0,

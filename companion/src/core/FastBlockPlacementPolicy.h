@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string_view>
 namespace praxis::companion {
@@ -181,6 +182,41 @@ struct FastPlacementPendingFence {
         return false;
     }
 };
+enum class FastPlacementPredictionDisposition {
+    Pending, Matching, Rejected, Replaced, Expired
+};
+// A matching client prediction is not a server ACK. Keep observing it until
+// the bounded 32-tick window expires; only still-air after three ticks counts
+// as one rejection, and a different block is a user/world replacement.
+inline constexpr FastPlacementPredictionDisposition fastPlacementPredictionDisposition(
+    std::uint64_t elapsedTicks,bool matches,bool air) noexcept {
+    if(elapsedTicks>=32) {
+        if(matches)return FastPlacementPredictionDisposition::Expired;
+        return air?FastPlacementPredictionDisposition::Rejected
+            :FastPlacementPredictionDisposition::Replaced;
+    }
+    if(matches)return FastPlacementPredictionDisposition::Matching;
+    if(elapsedTicks<3)return FastPlacementPredictionDisposition::Pending;
+    return air?FastPlacementPredictionDisposition::Rejected
+        :FastPlacementPredictionDisposition::Replaced;
+}
+using FastPlacementClock=std::chrono::steady_clock;
+// The trial itself writes forcedClock. Comparing only with beforeClock would
+// count that own write as native evidence, so require a distinct third value.
+inline constexpr bool fastPlacementNativeClockMoved(
+    FastPlacementClock::time_point beforeClock,
+    FastPlacementClock::time_point forcedClock,
+    FastPlacementClock::time_point afterClock) noexcept {
+    return forcedClock!=beforeClock && afterClock!=forcedClock && afterClock!=beforeClock;
+}
+enum class FastPlacementClockRestore { PreserveNative, RestoreOriginal, SetNow };
+inline constexpr FastPlacementClockRestore fastPlacementClockRestore(
+    bool nativeClockMoved,bool nativeEffect) noexcept {
+    if(nativeClockMoved)return FastPlacementClockRestore::PreserveNative;
+    return nativeEffect?FastPlacementClockRestore::SetNow
+        :FastPlacementClockRestore::RestoreOriginal;
+}
+
 // A native continuation is only evidence of an actual placement when the
 // GameMode build clock advanced or the destination stopped being air. Writing
 // buildingTickDelay (or a zeroed delay scale) without either signal is not

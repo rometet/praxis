@@ -211,18 +211,19 @@ void toggleTick(IClientInstance& client) {
     auto const now=GetTickCount64();
     // The LL KeyInputEvent can be consumed by another feature, so also poll
     // physical key edges. consumeKeyEdge() de-duplicates the two sources.
-    for(auto const [enabled,key,modifiers,isSneak]: {
-        std::tuple<bool,int,unsigned,bool>{o.sneakEnabled,o.sneakToggleKey,o.sneakModifiers,true},
-        std::tuple<bool,int,unsigned,bool>{o.sprintEnabled,o.sprintToggleKey,o.sprintModifiers,false}
-    }) {
+    auto const physicalModifiers=currentModifiers();
+    int previousKey=-1;
+    for(int key:{o.sneakToggleKey,o.sprintToggleKey}) {
+        if(key==previousKey)continue;
+        previousKey=key;
         bool const down=key>0 && key<256 && (GetAsyncKeyState(key)&0x8000)!=0;
-        if(!down) {
-            toggles.consumeKeyEdge(key,false,now);
-            continue;
-        }
-        if(admitted && enabled && modifiersMatch(modifiers,currentModifiers())
-            && toggles.consumeKeyEdge(key,true,now)) {
-            if(isSneak) {
+        // Synchronize edges even while GUI/chat owns input. A key held during
+        // that transition cannot produce a fresh toggle after returning.
+        bool const freshEdge=toggles.consumeKeyEdge(key,down,now);
+        if(!down) continue;
+        auto const action=toggleAction(o,key,physicalModifiers);
+        if(admitted && freshEdge && action!=ToggleAction::None) {
+            if(action==ToggleAction::Sneak) {
                 toggles.sneak=!toggles.sneak;
                 logGuiInfo(toggles.sneak?"ToggleSneakSprint: Sneak intent ON (polled)"
                                             :"ToggleSneakSprint: Sneak intent OFF (polled)");
@@ -233,14 +234,14 @@ void toggleTick(IClientInstance& client) {
             }
         }
     }
+    // Manual vanilla Shift/Ctrl always takes precedence. Conflicting chords
+    // were rejected above, so one press cannot toggle and cancel in one tick.
+    toggles.manualOverride((GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,
+        (GetAsyncKeyState(VK_CONTROL)&0x8000)!=0);
     if(!admitted) {
         publishToggleIntent(false);
         return;
     }
-    // Manual vanilla Shift/Ctrl should always take precedence and cancel
-    // automation, but their actual key state is never overwritten here.
-    toggles.manualOverride((GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,
-        (GetAsyncKeyState(VK_CONTROL)&0x8000)!=0);
     publishToggleIntent(true);
 }
 void angleLockTick(IClientInstance& client) {
@@ -340,17 +341,6 @@ void key(ll::event::KeyInputEvent& event) {
     auto const s = settings();
     if (!s->on(Feature::ToggleSneakSprint)) return;
     int const code = event.keyCode();
-    if (event.isDown()) {
-        if (code == VK_SHIFT || code == VK_LSHIFT || code == VK_RSHIFT) {
-            std::lock_guard lock(stateMutex);
-            toggles.manualOverride(true, false);
-            publishToggleIntent(true);
-        } else if (code == VK_CONTROL || code == VK_LCONTROL || code == VK_RCONTROL) {
-            std::lock_guard lock(stateMutex);
-            toggles.manualOverride(false, true);
-            publishToggleIntent(true);
-        }
-    }
     if (!event.isDown()) {
         // Preserve key-up edges even if a GUI consumed the key-down event.
         std::lock_guard lock(stateMutex);
@@ -361,7 +351,8 @@ void key(ll::event::KeyInputEvent& event) {
     auto const& o = s->toggleSneakSprint;
     auto const modifiers = currentModifiers();
     std::lock_guard lock(stateMutex);
-    if (o.sneakEnabled && code == o.sneakToggleKey && modifiersMatch(o.sneakModifiers, modifiers)) {
+    auto const action=toggleAction(o,code,modifiers);
+    if (action==ToggleAction::Sneak) {
         if (toggles.consumeKeyEdge(code, true, GetTickCount64())) {
             toggles.sneak = !toggles.sneak;
             logGuiInfo(toggles.sneak?"ToggleSneakSprint: Sneak intent ON (LL key)"
@@ -369,7 +360,7 @@ void key(ll::event::KeyInputEvent& event) {
         }
         publishToggleIntent(true);
         event.cancel();
-    } else if (o.sprintEnabled && code == o.sprintToggleKey && modifiersMatch(o.sprintModifiers, modifiers)) {
+    } else if (action==ToggleAction::Sprint) {
         if (toggles.consumeKeyEdge(code, true, GetTickCount64())) {
             toggles.sprint = !toggles.sprint;
             logGuiInfo(toggles.sprint?"ToggleSneakSprint: Sprint intent ON (LL key)"

@@ -22,6 +22,21 @@ inline bool validToggleSneakSprintOptions(ToggleSneakSprintOptions const& o) noe
         && o.sneakModifiers == o.sprintModifiers) return false;
     return true;
 }
+// Shift/Ctrl are vanilla manual-override keys. A chord containing either is
+// rejected at runtime so the same physical press cannot toggle automation and
+// immediately cancel it. Alt and unmodified chords keep their existing behavior.
+inline constexpr bool toggleChordAllowed(unsigned actualModifiers) noexcept {
+    return (actualModifiers&(modifierBit(HotkeyModifier::Control)
+        |modifierBit(HotkeyModifier::Shift)))==0;
+}
+enum class ToggleAction { None, Sneak, Sprint };
+inline ToggleAction toggleAction(ToggleSneakSprintOptions const& o,int code,unsigned modifiers) noexcept {
+    if(code<=0||!toggleChordAllowed(modifiers))return ToggleAction::None;
+    bool const sneak=o.sneakEnabled&&code==o.sneakToggleKey&&modifiersMatch(o.sneakModifiers,modifiers);
+    bool const sprint=o.sprintEnabled&&code==o.sprintToggleKey&&modifiersMatch(o.sprintModifiers,modifiers);
+    if(sprint&&(!sneak||o.sneakModifiers==anyModifiers))return ToggleAction::Sprint;
+    return sneak?ToggleAction::Sneak:ToggleAction::None;
+}
 struct ToggleStates {
     bool sneak{}, sprint{};
     bool appliedSneak{}, appliedSprint{};

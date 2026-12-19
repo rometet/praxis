@@ -35,7 +35,7 @@ add_cxflags("/utf-8", "/EHs", "-Wno-invalid-offsetof", "-Wno-microsoft-cast", "-
 local integrated_sources = {"src/map/chiyan/TerrainPalette.cpp", "src/map/chiyan/NativeTerrain.cpp", "src/map/TerrainBaker.cpp", "src/map/MapCore.cpp", "src/map/MapPersistence.cpp", "src/map/MapDataSource.cpp",
     "src/map/MapRenderer.cpp", "src/map/MapGraphics.cpp", "src/map/MapRuntime.cpp", "src/runtime/InformationRuntime.cpp",
     "src/runtime/GameplayRuntime.cpp", "src/runtime/DeathLog.cpp",
-    "src/render/InformationHud.cpp", "src/render/BlockInfoHud.cpp", "src/render/NativeDurabilityHud.cpp", "src/render/PlayerHud.cpp", "src/gui/HudTools.cpp", "src/runtime/ConfigStorage.cpp",
+    "src/render/InformationHud.cpp", "src/render/BlockInfoHud.cpp", "src/render/NativeDurabilityHud.cpp", "src/render/PlayerHud.cpp", "src/gui/HudTools.cpp", "src/runtime/ConfigStorage.cpp", "src/runtime/LegacyOreUiService.cpp",
     "src/runtime/ShapeWorldStore.cpp"}
 
 table.insert(integrated_sources, "src/render/InventoryHud.cpp")
@@ -229,6 +229,16 @@ target("PraxisCompanionConfigStorageTests")
     add_includedirs("src", "tests")
     add_files("tests/ConfigStorageTests.cpp", "src/runtime/ConfigStorage.cpp")
     add_packages("levilamina")
+target_end()
+
+target("PraxisCompanionLegacyOreUiServiceTests")
+    set_kind("binary")
+    set_default(false)
+    add_defines("PRAXIS_CONFIG_STORAGE_TEST")
+    add_includedirs("src", "tests")
+    add_files("tests/LegacyOreUiServiceTests.cpp", "src/runtime/LegacyOreUiService.cpp", "src/runtime/ConfigStorage.cpp")
+    add_packages("levilamina")
+    add_syslinks("bcrypt", "user32")
 target_end()
 
 -- Keep the compile-only gate and its original translation units independent.
@@ -855,6 +865,20 @@ target("PraxisCompanionTabTpsSourcePortTests")
     set_default(false)
     add_includedirs("src")
     add_files("tests/TabTpsSourcePortTests.cpp")
+target_end()
+
+target("PraxisCompanionTabTpsDisplayPolicyTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TabTpsDisplayPolicyTests.cpp")
+target_end()
+
+target("PraxisCompanionTabTpsLayoutSnapshotTests")
+    set_kind("binary")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/TabTpsLayoutSnapshotTests.cpp")
 target_end()
 
 target("PraxisCompanionTabTpsProtocolTests")

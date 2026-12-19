@@ -1,5 +1,7 @@
 #include "platform/TabTpsClient.h"
 #include "core/Settings.h"
+#include "core/TabTpsDisplayPolicy.h"
+#include "core/TabTpsDisplayStorage.h"
 #include "core/TopHudLayout.h"
 #include "gui/GuiBridge.h"
 #include "runtime/InformationRuntime.h"
@@ -14,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -42,6 +46,8 @@ struct Store{
     DisplaySettings options;
     std::filesystem::path file;
     std::string error;
+    bool savePending{};
+    ULONGLONG savePendingSince{};
 };
 Store& store(){static auto* p=new Store;return *p;}
 
@@ -80,48 +86,64 @@ void loadLocked(Store& state) {
         else if(key=="footer" && value.size()<=160 && validModules(value))cfg.footer=value;
         else if(key=="actionModules" && value.size()<=160 && validModules(value))cfg.actionbar=value;
         else if(key=="bossModules" && value.size()<=160 && validModules(value))cfg.bossbar=value;
-        else if(key=="separator" && value.size()<=16)cfg.separator=value;
+        else if(key=="separator" && display::validSeparator(value))cfg.separator=value;
         else if(key=="fill"){try {int v=std::stoi(value);if(v>=0&&v<=3)cfg.fill=static_cast<v2::Fill>(v);}catch(...){}}
         else if(key=="notches"){try {int v=std::stoi(value);if(v==0||v==6||v==10||v==12||v==20)cfg.notches=v;}catch(...){}}
         else if(key=="offsetY"){try{float v=std::stof(value);if(std::isfinite(v)&&v>=0&&v<=400)cfg.tabYOffset=v;}catch(...){}}
-        else if(key=="fontScale"){try{float v=std::stof(value);if(std::isfinite(v)&&v>=0.65&&v<=2.0)cfg.fontScale=v;}catch(...){}}
+        else if(key=="fontScale"){try{float v=std::stof(value);if(display::validFontScale(v))cfg.fontScale=v;}catch(...){}}
     }
+}
+void saveSettingsLocked(Store& state) {
+    auto const& cfg=state.options;
+    std::ostringstream out;
+    out<<"# Bedrock port options, not original Java TabTPS config\n";
+    out<<"tab="<<cfg.tabEnabled<<"\nactionbar="<<cfg.actionbarEnabled
+       <<"\nbossbar="<<cfg.bossbarEnabled
+       <<"\nhidePlayers="<<cfg.customOverlayNoPlayerList
+       <<"\nheader="<<cfg.header<<"\nfooter="<<cfg.footer
+       <<"\nactionModules="<<cfg.actionbar<<"\nbossModules="<<cfg.bossbar
+       <<"\nseparator="<<cfg.separator
+       <<"\nfill="<<int(cfg.fill)<<"\nnotches="<<cfg.notches
+       <<"\noffsetY="<<cfg.tabYOffset<<"\nfontScale="<<cfg.fontScale<<"\n";
+    auto const result=display::writeDisplaySettings(state.file,out.str());
+    if(result==display::DisplayStorageResult::WriteFailed){
+        state.error="Cannot write settings";
+        return;
+    }
+    if(result==display::DisplayStorageResult::ReplaceFailed){
+        state.error="Settings save failed";
+        return;
+    }
+    state.error.clear();
+    state.savePending=false;
+}
+void flushSettingsLocked(Store& state,bool force=false) {
+    if(!state.savePending)return;
+    auto const now=GetTickCount64();
+    if(!display::displaySaveDue(now,state.savePendingSince,force))return;
+    state.savePendingSince=now;
+    saveSettingsLocked(state);
 }
 DisplaySettings snapshotSettings() {
     auto& state=store();
     std::lock_guard lock(state.mutex);
     loadLocked(state);
+    flushSettingsLocked(state);
     return state.options;
 }
-void applySettings(DisplaySettings const& cfg){
-    auto& state=store();
-    std::lock_guard lock(state.mutex);
-    loadLocked(state);
-    state.options=cfg;
-    if(state.file.empty())return; // settings still work in session
-    try{
-        std::filesystem::create_directories(state.file.parent_path());
-        auto tmp=state.file;
-        tmp+=".pending";
-        std::ofstream out(tmp,std::ios::trunc|std::ios::binary);
-        if(!out){state.error="Cannot write settings";return;}
-        out<<"# Bedrock port options, not original Java TabTPS config\n";
-        out<<"tab="<<cfg.tabEnabled<<"\nactionbar="<<cfg.actionbarEnabled
-           <<"\nbossbar="<<cfg.bossbarEnabled
-           <<"\nhidePlayers="<<cfg.customOverlayNoPlayerList
-           <<"\nheader="<<cfg.header<<"\nfooter="<<cfg.footer
-           <<"\nactionModules="<<cfg.actionbar<<"\nbossModules="<<cfg.bossbar
-           <<"\nseparator="<<cfg.separator
-           <<"\nfill="<<int(cfg.fill)<<"\nnotches="<<cfg.notches
-           <<"\noffsetY="<<cfg.tabYOffset<<"\nfontScale="<<cfg.fontScale<<"\n";
-        out.close();
-        if(!MoveFileExW(tmp.c_str(),state.file.c_str(),
-                        MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
-            state.error="Settings save failed";
-            return;
+void applySettings(DisplaySettings const& cfg,bool deferSave=false){
+    {
+        auto& state=store();
+        std::lock_guard lock(state.mutex);
+        loadLocked(state);
+        state.options=cfg;
+        if(!state.file.empty()){ // settings still work in session
+            state.savePending=true;
+            state.savePendingSince=GetTickCount64();
+            flushSettingsLocked(state,!deferSave);
         }
-        state.error.clear();
-    }catch(...){state.error="Settings save failed";}
+    }
+    clearPanelSnapshots();
 }
 bool foreground(){
     DWORD owner{};
@@ -153,22 +175,46 @@ ImVec4 color(std::uint32_t c){
 struct TextGeometry {
     float width{};
     float height{};
+    float x{};
+    float y{};
+    float unclampedWidth{};
+    float pixelSize{};
 };
+struct ColoredGlyph {
+    std::size_t length{};
+    char32_t codepoint{};
+};
+ColoredGlyph coloredGlyph(std::vector<v2::Colored> const& line,std::size_t offset) noexcept {
+    unsigned char bytes[4]{};
+    auto const count=std::min<std::size_t>(4,line.size()-offset);
+    for(std::size_t i=0;i<count;++i)
+        bytes[i]=static_cast<unsigned char>(line[offset+i].c);
+    display::Utf8Codepoint decoded{};
+    if(display::decodeUtf8(bytes,count,decoded))return {decoded.length,decoded.value};
+    return {1,static_cast<unsigned char>(line[offset].c)};
+}
+float coloredGlyphAdvance(ImFont* font,ColoredGlyph const& glyph,float scale) {
+    return font->GetCharAdvance(static_cast<ImWchar>(glyph.codepoint))*scale;
+}
 TextGeometry drawColoredLine(ImDrawList* draw, ImVec2 center, float y,
                              std::vector<v2::Colored> const& line,
                              float scale, ImGuiViewport const& view) {
     if(line.empty())return {};
     auto* font=ImGui::GetFont();
-    float fontSize=ImGui::GetFontSize()*std::clamp(scale,.325f,6.0f);
+    float const pixelSize=ImGui::GetFontSize()*std::clamp(scale,.325f,6.0f);
+    float fontSize=pixelSize;
     if(!font || !(fontSize>0.f) || !(font->FontSize>0.f))return {};
     auto measure=[&](float size){
         float advance=0.f;
-        for(auto const& c:line)
-            advance+=font->GetCharAdvance(static_cast<unsigned char>(c.c))
-                     *size/font->FontSize;
+        for(std::size_t i=0;i<line.size();){
+            auto const glyph=coloredGlyph(line,i);
+            advance+=coloredGlyphAdvance(font,glyph,size/font->FontSize);
+            i+=glyph.length;
+        }
         return advance;
     };
     float width=measure(fontSize);
+    float const unclampedWidth=width;
     // The exact same glyph advances are used for measuring AND drawing,
     // so letters never extend beyond their reserved, viewport-clamped area.
     const float limit=std::max(32.f,view.Size.x-24.f);
@@ -178,19 +224,23 @@ TextGeometry drawColoredLine(ImDrawList* draw, ImVec2 center, float y,
     }
     float const minX=view.Pos.x+12.f;
     float const maxX=std::max(minX,view.Pos.x+view.Size.x-12.f-width);
-    float x=std::clamp(center.x-width*.5f,minX,maxX);
+    float const left=std::clamp(center.x-width*.5f,minX,maxX);
+    float x=left;
     auto const fontScale=fontSize/font->FontSize;
-    for(auto const& ch:line){
-        const char glyph[2]={ch.c,0};
-        if(ch.c!=' '){
+    for(std::size_t i=0;i<line.size();){
+        auto const glyph=coloredGlyph(line,i);
+        char text[5]{};
+        for(std::size_t j=0;j<glyph.length;++j)text[j]=line[i+j].c;
+        if(glyph.codepoint!=U' '){
             draw->AddText(font,fontSize,{x+1.f,y+1.f},
-                IM_COL32(0,0,0,180),glyph,glyph+1);
+                IM_COL32(0,0,0,180),text,text+glyph.length);
             draw->AddText(font,fontSize,{x,y},
-                ImGui::GetColorU32(color(ch.rgb)),glyph,glyph+1);
+                ImGui::GetColorU32(color(line[i].rgb)),text,text+glyph.length);
         }
-        x+=font->GetCharAdvance(static_cast<unsigned char>(ch.c))*fontScale;
+        x+=coloredGlyphAdvance(font,glyph,fontScale);
+        i+=glyph.length;
     }
-    return {width,fontSize+3.f};
+    return {width,fontSize+3.f,left,y,unclampedWidth,pixelSize};
 }
 // Height of one rendered telemetry line. The boss-bar stack also reserves the
 // 8 px bar below it, so this must match drawColoredLine/drawWindow exactly
@@ -200,13 +250,12 @@ float telemetryLineHeight(float scale) {
     if(!font||!(font->FontSize>0.f))return 0.f;
     return ImGui::GetFontSize()*std::clamp(scale,.325f,6.f)+3.f;
 }
-void displayWindow(char const* key,ImVec2 anchor,float y,
+void displayWindow(std::uint64_t generation,std::size_t panelIndex,ImVec2 anchor,float y,
     std::vector<v2::Colored> const& header,
     std::vector<v2::Colored> const& footer,float opacity,float scale,
     HudTransform const& transform,
     bool boss=false,v2::Snapshot const* sample=nullptr,
     v2::Fill fill=v2::Fill::Mspt,int segments=20) {
-    (void)key;
     (void)opacity; // The requested Java-style text has no panel background.
     auto* viewport=ImGui::GetMainViewport();
     if(!viewport || !(viewport->Size.x>0.f&&viewport->Size.y>0.f))return;
@@ -218,6 +267,34 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
     float const requestedY=boss ? std::max(0.f,y)
         : std::clamp(y,6.f,std::max(6.f,viewport->Size.y-24.f));
     float currentY=viewport->Pos.y+requestedY;
+    PanelSnapshot panel{};
+    panel.generation=generation;
+    panel.viewport={viewport->Pos.x,viewport->Pos.y,viewport->Size.x,viewport->Size.y};
+    panel.requestedY=requestedY;
+    panel.anchorX=anchor.x;
+    panel.anchorY=anchor.y;
+    panel.transform=transform;
+    panel.fontSize=ImGui::GetFontSize();
+    panel.boss=boss;
+    float minX=std::numeric_limits<float>::max();
+    float minY=std::numeric_limits<float>::max();
+    float maxX=std::numeric_limits<float>::lowest();
+    float maxY=std::numeric_limits<float>::lowest();
+    bool any{};
+    auto include=[&](float x,float y,float w,float h){
+        if(!(w>0.f)||!(h>0.f))return;
+        any=true;minX=std::min(minX,x);minY=std::min(minY,y);
+        maxX=std::max(maxX,x+w);maxY=std::max(maxY,y+h);
+    };
+    auto publish=[&](){
+        if(any){
+            panel.rect={minX,minY,maxX-minX,maxY-minY};
+            panel.contentWidth=panel.rect.width;
+            panel.contentHeight=panel.rect.height;
+            panel.valid=true;
+        }
+        publishPanelSnapshot(panelIndex,panel);
+    };
     if(transform.custom&&validHudTransform(transform)){
         scale*=transform.scale;
         auto* font=ImGui::GetFont();
@@ -227,7 +304,11 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
         auto measure=[&](std::vector<v2::Colored> const& line){
             TextGeometry result{};
             if(line.empty())return result;
-            for(auto const& ch:line)result.width+=font->GetCharAdvance(static_cast<unsigned char>(ch.c))*pixelSize/font->FontSize;
+            for(std::size_t i=0;i<line.size();){
+                auto const glyph=coloredGlyph(line,i);
+                result.width+=coloredGlyphAdvance(font,glyph,pixelSize/font->FontSize);
+                i+=glyph.length;
+            }
             result.height=pixelSize*(result.width>limit?limit/result.width:1.f)+3.f;
             result.width=std::min(result.width,limit);
             return result;
@@ -243,18 +324,26 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
         center.x=viewport->Pos.x+x+box.width*.5f;
         currentY=viewport->Pos.y+std::clamp(box.y,0.f,std::max(0.f,viewport->Size.y-height-4.f));
     }
+    panel.referenceScale=scale;
+    panel.referencePixelSize=panel.fontSize*std::clamp(scale,.325f,6.f);
     float lineWidth=0.f;
-    if(!header.empty()){
-        auto g=drawColoredLine(draw,center,currentY,header,scale,*viewport);
+    auto drawLine=[&](std::vector<v2::Colored> const& line){
+        if(line.empty())return;
+        auto g=drawColoredLine(draw,center,currentY,line,scale,*viewport);
+        if(g.width>0.f&&g.height>0.f){
+            include(g.x,currentY,g.width,g.height);
+            if(panel.lineCount<panel.lineWidths.size()){
+                panel.lineWidths[panel.lineCount]=g.unclampedWidth;
+                ++panel.lineCount;
+                panel.referencePixelSize=g.pixelSize;
+            }
+        }
         currentY+=g.height;
         lineWidth=std::max(lineWidth,g.width);
-    }
-    if(!footer.empty()){
-        auto g=drawColoredLine(draw,center,currentY,footer,scale,*viewport);
-        currentY+=g.height;
-        lineWidth=std::max(lineWidth,g.width);
-    }
-    if(!boss)return;
+    };
+    drawLine(header);
+    drawLine(footer);
+    if(!boss){publish();return;}
     // Original Java semantics: notched bar fill and grade color; unlike
     // Java's title, the label is drawn without a rectangular background.
     const auto grade=sample?v2::bossGrade(*sample,fill):v2::Grade::Missing;
@@ -268,7 +357,8 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
     float const gap=segments<=0?0.f:2.f;
     float const barW=std::max(1.f,(width-gap*(chunks-1))/chunks);
     float const left=center.x-width*.5f;
-    if(currentY+9.f>viewport->Pos.y+viewport->Size.y-4.f)return;
+    if(currentY+9.f>viewport->Pos.y+viewport->Size.y-4.f){publish();return;}
+    include(left,currentY,width,8.f);
     const auto fraction=progress?std::clamp(*progress,0.f,1.f):0.f;
     for(int i=0;i<chunks;++i){
         const float x=left+i*(barW+gap);
@@ -279,6 +369,7 @@ void displayWindow(char const* key,ImVec2 anchor,float y,
             draw->AddRectFilled({x,currentY},{x+barW*local,currentY+8.f},
                                 ImGui::GetColorU32(color(rgb)),1.f);
     }
+    publish();
 }
 bool inputCsv(char const* label,std::string& current,bool& changed){
     char buffer[192]{};
@@ -309,7 +400,9 @@ bool tabHudNeeded() noexcept {
     }catch(...){return false;}
 }
 void drawTabHud(void* ctx) noexcept {
+    clearPanelSnapshots();
     if(!ctx||!tabHudNeeded())return;
+    auto const generation=worldGeneration.load();
     auto* previous=ImGui::GetCurrentContext();
     ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx));
     try{
@@ -329,7 +422,7 @@ void drawTabHud(void* ctx) noexcept {
                 // Keep the Java-style telemetry footer BELOW that list.
                 const float y=cfg.tabYOffset
                     +(cfg.customOverlayNoPlayerList?0.f:365.f);
-                displayWindow("TabTPS List##tabtps", {.5f,0.f},y,
+                displayWindow(generation,0,{.5f,0.f},y,
                     head,foot,0.f,cfg.fontScale,layouts[0]);
             }
         }
@@ -346,7 +439,7 @@ void drawTabHud(void* ctx) noexcept {
                 const float height=viewport?viewport->Size.y:0.f;
                 // Native hotbar/health usually occupy the bottom ~130 px.
                 // Place Java-like action text ABOVE them, never over slots.
-                displayWindow("Action Bar##tabtps", {.5f,0.f},
+                displayWindow(generation,1,{.5f,0.f},
                     std::max(20.f,height-215.f),{},list,0.f,cfg.fontScale,layouts[1]);
             }
         }
@@ -372,17 +465,18 @@ void drawTabHud(void* ctx) noexcept {
             auto const stack=topHudStack(height,jadeVisible,jade.y,
                 jade.y+jade.height,bossHeight);
             if(layouts[2].custom||stack.tabBossVisible)
-                displayWindow("Boss Bar##tabtps", {.5f,0.f},stack.tabBossY,
+                displayWindow(generation,2,{.5f,0.f},stack.tabBossY,
                     {},list,0.f,cfg.fontScale,layouts[2],true,sample?&*sample:nullptr,
                     cfg.fill,cfg.notches);
         }
-    }catch(...){}
+    }catch(...){clearPanelSnapshots();}
     ImGui::SetCurrentContext(previous);
 }
 void drawTabTpsSettingsPage() noexcept {
     try{
         auto cfg=snapshotSettings();
         bool changed=false;
+        bool deferSave=false;
         ImGui::TextUnformatted("TabTPS");
         ImGui::TextDisabled("原典: jpenilla/TabTPS e0e55e9 (MIT) のBedrock向け移植");
         ImGui::TextWrapped("サーバーが送る計測値をそのまま表示します。BDSの60秒TPS、シミュレーションMSPT、プレイヤーごとのping、OS CPU、プロセスRAM、オンライン人数を独立に取得します。");
@@ -397,10 +491,13 @@ void drawTabTpsSettingsPage() noexcept {
         inputCsv("Tabフッター",cfg.footer,changed);
         inputCsv("Action Bar",cfg.actionbar,changed);
         inputCsv("Boss Bar",cfg.bossbar,changed);
-        char sep[18]{};
+        char sep[display::separatorMaxBytes+1]{};
         std::snprintf(sep,sizeof(sep),"%s",cfg.separator.c_str());
         if(ImGui::InputText("区切り文字",sep,sizeof(sep))){
-            cfg.separator=sep;changed=true;
+            std::string_view const value(sep);
+            if(display::validSeparator(value)){
+                cfg.separator=std::string(value);changed=true;
+            }
         }
         ImGui::SeparatorText("Boss Bar");
         int fill=static_cast<int>(cfg.fill);
@@ -415,9 +512,13 @@ void drawTabTpsSettingsPage() noexcept {
         if(ImGui::Combo("目盛り",&notches,overlays,5)){
             cfg.notches=options[notches];changed=true;
         }
-        changed|=ImGui::SliderFloat("Tabフッターの追加Yオフセット",&cfg.tabYOffset,0.f,300.f,"%.0f px");
-        changed|=ImGui::SliderFloat("表示倍率",&cfg.fontScale,.65f,2.f,"%.2fx");
-        if(changed)applySettings(cfg);
+        bool const offsetChanged=ImGui::SliderFloat(
+            "Tabフッターの追加Yオフセット",&cfg.tabYOffset,0.f,300.f,"%.0f px");
+        bool const scaleChanged=ImGui::SliderFloat(
+            "表示倍率",&cfg.fontScale,display::minFontScale,display::maxFontScale,"%.2fx");
+        changed|=offsetChanged||scaleChanged;
+        deferSave|=offsetChanged||scaleChanged;
+        if(changed)applySettings(cfg,deferSave);
         ImGui::SeparatorText("現在の観測値（偽のTPSへフォールバックしません）");
         auto snapshot=telemetryView(GetTickCount64());
         if(snapshot){

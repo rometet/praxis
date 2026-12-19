@@ -29,6 +29,8 @@ bool fastBlockPlacementWireProbeInstalled() noexcept {return false;}
 char const* handRestockStatus() noexcept {return "未実行";}
 unsigned mapCalls{}, infoCalls{}, previewCalls{}, cameraStatusCalls{}, checks{}, frames{};
 std::uint32_t lastBindingEdits{};
+std::uint64_t testRevision{},testProfile{};
+bool testUpdateResult=true,testFlushResult=true;
 char const* cameraStatusFixture="OFF";
 char const* cameraCandidateStatus() noexcept {
     ++cameraStatusCalls;
@@ -36,9 +38,12 @@ char const* cameraCandidateStatus() noexcept {
 }
 RuntimeConfig runtimeConfigSnapshot() { return testConfig; }
 bool updateRuntimeConfig(RuntimeConfig const& next) { testConfig = next; return true; }
-RuntimeConfigView runtimeConfigView() {return {testConfig,0};}
-bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t revision,std::uint32_t edits) {lastBindingEdits=edits;return revision==0&&updateRuntimeConfig(next);}
-bool flushRuntimeConfig() noexcept { return true; }
+RuntimeConfigView runtimeConfigView() {return {testConfig,testRevision,testProfile};}
+bool updateRuntimeConfigIfRevision(RuntimeConfig const& next,std::uint64_t revision,std::uint32_t edits) {lastBindingEdits=edits;if(revision!=testRevision||!testUpdateResult)return false;++testRevision;return updateRuntimeConfig(next);}
+bool flushRuntimeConfig() noexcept { return testFlushResult; }
+bool flushRuntimeConfigAndWait(std::uint64_t,unsigned) noexcept { return testFlushResult; }
+LegacyOreUiStatusSnapshot runtimeLegacyOreUiStatus() { return {}; }
+bool retryLegacyOreUiApplication() noexcept { return true; }
 std::string miniHudWorldScopeStatus() { return "headless / オーバーワールド / 保存済み 0 件"; }
 bool resetCurrentMiniHudShapeWorld() noexcept { return true; }
 std::vector<std::string> listRuntimeProfiles() { return {"Example"}; }
@@ -77,8 +82,13 @@ void cancelCommandKeysCapture() noexcept {}
 // Map's terrain/settings runtime has its own integration tests. Here the stub
 // verifies that the existing Map page still reaches its actual consumer API.
 void drawMapSettings() noexcept { ++mapCalls; ImGui::TextUnformatted("Map settings consumer"); }
-std::array<int,map::mapActionCount> mapActionBindings() noexcept {return {};}
-bool setMapActionBinding(map::MapAction,int) noexcept {return true;}
+std::array<int,map::mapActionCount> testMapKeys{};
+std::array<int,map::mapActionCount> mapActionBindings() noexcept {return testMapKeys;}
+bool setMapActionBinding(map::MapAction action,int key) noexcept {
+    if(unsigned(action)>=testMapKeys.size())return false;
+    testMapKeys[unsigned(action)]=key;
+    return true;
+}
 HudRect durabilityHudBounds() noexcept { return {}; }
 HudRect informationHudBounds() noexcept { return {}; }
 std::shared_ptr<InformationSnapshot const> informationSnapshot() noexcept {
@@ -1136,6 +1146,39 @@ void testCameraSingleKeyHotkeyUi() {
     unifiedHotkeyTestApi={};unifiedHotkeyTestKeys={};cancelUnifiedHotkeyCapture();ImGui::DestroyContext(context);
 }
 
+void testTabTpsLayoutPreview() {
+    auto* context=ImGui::CreateContext();auto& io=ImGui::GetIO();
+    io.IniFilename=nullptr;io.LogFilename=nullptr;io.DisplaySize={800,600};io.DeltaTime=1.f/60;
+    check(configureLegacyUiFont(LegacyUiFontFamily::CorporateLogo,18.f),"TabTPS layout preview font");
+    unsigned char* pixels{};int width{},height{};io.Fonts->GetTexDataAsRGBA32(&pixels,&width,&height);
+    unifiedHotkeyTestApi={};unifiedHotkeyTestKeys={};unifiedHotkeyTestOwner=true;testConfig={};
+    tabtps::PanelSnapshot snapshot{};
+    worldGeneration.store(44);snapshot.generation=44;
+    snapshot.valid=true;snapshot.viewport={10.f,20.f,800.f,600.f};snapshot.rect={110.f,120.f,123.f,45.f};
+    snapshot.fontSize=18.f;snapshot.referenceScale=1.f;snapshot.referencePixelSize=18.f;
+    snapshot.lineWidths={123.f,0.f};snapshot.lineCount=1;snapshot.requestedY=100.f;snapshot.anchorX=.5f;
+    auto draw=[&]{
+        ImGui::NewFrame();ImGui::SetNextWindowPos({0,0});ImGui::SetNextWindowSize({800,600});
+        ImGui::Begin("TabTPS layout preview fixture");bool changed=false;
+        drawHudLayoutEditor(testConfig,changed,8,{});ImGui::End();ImGui::Render();++frames;
+    };
+    tabtps::publishPanelSnapshot(0,snapshot);draw();
+    check(hudLayoutTestSelectedTarget==8&&hudLayoutTestSnapshotRects[8],
+          "HUD editor consumes the real TabTPS draw snapshot");
+    auto const actual=hudLayoutTestPanelRects[8];
+    check(std::abs(actual.x-100.f)<.02f&&std::abs(actual.y-100.f)<.02f
+          &&std::abs(actual.width-123.f)<.02f&&std::abs(actual.height-45.f)<.02f,
+          "HUD editor preserves actual rectangle and removes viewport origin once");
+    check(!hudLayoutTestSnapshotRects[9]&&!hudLayoutTestSnapshotRects[10],
+          "undrawn Action and Boss panels retain explicit fallback status");
+    worldGeneration.store(45);draw();
+    check(!hudLayoutTestSnapshotRects[8],"previous world snapshot ignored");
+    snapshot.generation=45;tabtps::publishPanelSnapshot(0,snapshot);
+    chunkHudNeeded();draw();
+    check(!hudLayoutTestSnapshotRects[8]&&std::abs(hudLayoutTestPanelRects[8].width-250.f)<.02f,
+          "missing snapshot uses the labelled 250px fallback, not a stale rectangle");
+    worldGeneration.store(0);ImGui::DestroyContext(context);
+}
 }
 int main() {
     try {
@@ -1163,6 +1206,7 @@ int main() {
         for(auto const& card:cards)check((ownedFeatureSlotMask&featureRegistryBit(static_cast<unsigned>(card.feature)))!=0,
               "reserved slots never form a module card");
         testStandaloneToggleBindings();
+        testTabTpsLayoutPreview();
         testCameraSingleKeyHotkeyUi();
 for (int family=0; family<3; ++family) testStandaloneFont(family);
         auto const packUiFixture=preparePackUiFixture();
