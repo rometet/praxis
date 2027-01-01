@@ -113,7 +113,7 @@ bool world2660ResolvePeers() {
     };
     op.peerCount=1;
     op.lholo.reset();
-    auto mod=ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+    auto mod=::praxis::compat::schematicMod();
     if(!mod)return true;
     if(mod->getType()!=ll::mod::NativeModManagerName || !mod->isEnabled())
         return false;

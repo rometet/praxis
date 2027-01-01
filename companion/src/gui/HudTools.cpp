@@ -10,7 +10,7 @@
 #include <atomic>
 #include <memory>
 #ifndef PRAXIS_HUD_TOOLS_HEADLESS
-#include "ll/api/mod/ModManagerRegistry.h"
+#include "AltematicaCompat.h"
 #include "ll/api/mod/NativeMod.h"
 #endif
 #include <Windows.h>
@@ -41,7 +41,7 @@ struct OptionalLholo {
     OptionalLholo() noexcept {
 #ifndef PRAXIS_HUD_TOOLS_HEADLESS
         try {
-            auto mod=ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+            auto mod=::praxis::compat::schematicMod();
             if(!mod||mod->getType()!=ll::mod::NativeModManagerName||!mod->isEnabled())return;
             auto native=std::static_pointer_cast<ll::mod::NativeMod>(mod);
             if(!native->getHandle()||!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -297,7 +297,7 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
 #endif
     // Direct category navigation; wrap on narrow windows, keep the existing
     // four registry categories and the same underlying row ownership.
-    constexpr char const* tabs[]{"すべて","Praxis 機能","Praxis 操作","LHolo","固定キー"};
+    constexpr char const* tabs[]{"すべて","Praxis 機能","Praxis 操作","Altematica","固定キー"};
     for(int i=0;i<5;++i){
         if(i&&ImGui::GetContentRegionAvail().x>ImGui::CalcTextSize(tabs[i]).x+font*1.2f)ImGui::SameLine();
         if(category==i)ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
@@ -317,7 +317,7 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
         bool const camera=row.group==0&&(row.id==static_cast<int>(Feature::Freelook)||row.id==static_cast<int>(Feature::FreeCamera)||row.id==static_cast<int>(Feature::OffhandSwap));
         return camera?2:row.group==0?1:row.group==3?3:row.group==-1?4:2;
     };
-    auto categoryLabel=[](int value) {return value==1?"Praxis：機能ON/OFF":value==2?"Praxis：操作キー／カメラ起動":value==3?"LHolo：設計図操作":"固定キー";};
+    auto categoryLabel=[](int value) {return value==1?"Praxis：機能ON/OFF":value==2?"Praxis：操作キー／カメラ起動":value==3?"Altematica：設計図操作":"固定キー";};
     auto contextLabel=[&](Binding const& row) {return isCameraRow(row)&&row.chord.modifiers==0?"ゲーム操作中 / 単キー（修飾キー不問）":row.group==0&&row.id==static_cast<int>(Feature::OffhandSwap)?"ゲーム操作中 / 実行":row.chord.contexts==4?"所持品・収納画面 / 実行":row.chord.contexts==1?"ゲーム操作中":"メニュー操作・ゲーム中";};
     auto conflictFor=[&](Binding const& row) {
         std::string with;
@@ -332,9 +332,9 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
     if(ImGui::CollapsingHeader("操作説明")){
         ImGui::TextWrapped("「割当」を選びキーを押す。Ctrl・Shift・Altも使用できます。Escで取消。「解除」は未設定、「初期化」は既定値。変更は現在の設定へ保存されます。");
         ImGui::TextWrapped("機能ON/OFFキー・操作を実行するキー・CommandKeysのマクロキーは、すべてこの画面で設定します。機能ページに重複した割当ボタンはありません。CommandKeysのマクロはキー未割当でも保存でき、自動で表示される行からここで割り当てます。");
-        ImGui::TextWrapped("修飾キーの条件は従来どおりです。F10・F11は固定で変更できません。LHoloのAlt+ホイールはLHolo側でON/OFFします。");
+        ImGui::TextWrapped("修飾キーの条件は従来どおりです。F10・F11は固定で変更できません。AltematicaのAlt+ホイールはAltematica側でON/OFFします。");
     }
-    if(!host.ready())disabledTextWrapped("LHolo連携は未準備です。LHolo側のキー割当を使えます。");
+    if(!host.ready())disabledTextWrapped("Altematica連携は未準備です。Altematica側のキー割当を使えます。");
     float const footer=ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.y;
     if(scrollToTop){ImGui::SetNextWindowScroll({0.f,0.f});scrollToTop=false;}
     ImGui::BeginChild("##unified_hotkeys",{0,std::max(40.f,ImGui::GetContentRegionAvail().y-footer)},ImGuiChildFlags_Borders);
@@ -446,7 +446,7 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
     ImGui::EndChild();
     if(ImGui::Button("全割当を初期化"))ImGui::OpenPopup("全割当の初期化##confirm");
     if(ImGui::BeginPopupModal("全割当の初期化##confirm",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-        ImGui::TextWrapped("Praxisと連携中のLHoloのキー割当をすべて初期値に戻します。");
+        ImGui::TextWrapped("Praxisと連携中のAltematicaのキー割当をすべて初期値に戻します。");
         if(ImGui::Button("初期化する")){for(auto const& row:rows)if(row.group>=0)changed=setBinding(c,host,row.group,row.id,0,0,2,bindingEdits)||changed;ImGui::CloseCurrentPopup();}
         ImGui::SameLine();if(ImGui::Button("キャンセル"))ImGui::CloseCurrentPopup();ImGui::EndPopup();
     }
@@ -539,7 +539,7 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
     if(requestedTarget>=6&&requestedTarget<8&&!foreignReady&&!dirty)refresh();
     if(requestedTarget>=0){
         if(tabTpsLayoutTarget(requestedTarget)||requestedTarget<(foreignReady?8:6))selected=requestedTarget;
-        else saveStatus="指定されたLHolo HUDに接続できません。既存の下書きは保持されています。";
+        else saveStatus="指定されたAltematica HUDに接続できません。既存の下書きは保持されています。";
     }
     ImGui::TextUnformatted("HUD配置");
     ImGui::TextWrapped("プレビューをドラッグして移動。変更は「保存」で確定し、「読込み」で取り消せます。");
@@ -548,7 +548,7 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
         bool accepted=true;
         if(foreignDirty){if(!host.ready())accepted=false;else for(auto const& value:foreign)if(!host.api.write_layout(&value,0))accepted=false;}
         if(accepted){c.informationOptions.hudLayouts=draft;changed=true;dirty=false;foreignDirty=false;saveStatus="配置を保存しました。Praxisの配置は現在の設定と保存設定に含まれます。";}
-        else saveStatus="LHoloの配置を保存できませんでした。「読込み」後に再試行してください。Praxisの下書きは未保存です。";
+        else saveStatus="Altematicaの配置を保存できませんでした。「読込み」後に再試行してください。Praxisの下書きは未保存です。";
     }ImGui::SameLine();
     if(ImGui::Button("全体を初期化")){draft.panels={};draft.effects={};draft.tabTps={};for(auto& value:foreign){value.custom=0;value.scale=1;value.x=value.y=0;value.anchor=0;}foreignDirty=foreignReady;dirty=true;}
     if(dirty)ImGui::TextDisabled("未保存の編集があります");
@@ -561,8 +561,8 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
 #endif
     auto localName=[](unsigned i)->char const*{
         if(tabTpsLayoutTarget(int(i)))return std::array{"TabTPS / Tab","TabTPS / Action Bar","TabTPS / Boss Bar"}[i-8];
-        if(i==6)return "LHolo 設計図";
-        if(i==7)return "LHolo 材料";
+        if(i==6)return "Altematica 設計図";
+        if(i==7)return "Altematica 材料";
         return i==5?hudDisplayNames[6]:hudDisplayNames[i];};
     auto isForeign=[](unsigned i){return i==6||i==7;};
     auto hasTarget=[&](int i){return i>=0&&std::find(targets.begin(),targets.end(),unsigned(i))!=targets.end();};
@@ -579,7 +579,7 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
 #ifdef PRAXIS_HUD_TOOLS_HEADLESS
     hudLayoutTestSelectedTarget=selected;
 #endif
-    disabledTextWrapped("枠の大きさは目安です。LHoloの倍率は現在のHUD倍率に掛け合わせます。");
+    disabledTextWrapped("枠の大きさは目安です。Altematicaの倍率は現在のHUD倍率に掛け合わせます。");
     auto display=ImGui::GetIO().DisplaySize;float cw=std::max(100.f,ImGui::GetContentRegionAvail().x),ch=std::max(80.f,std::min(360.f,ImGui::GetContentRegionAvail().y));
     float ratio=std::min(cw/std::max(1.f,display.x),ch/std::max(1.f,display.y));
     auto start=ImGui::GetCursorScreenPos();auto* draw=ImGui::GetWindowDrawList();draw->AddRectFilled(start,{start.x+display.x*ratio,start.y+display.y*ratio},IM_COL32(25,28,33,255));
@@ -636,6 +636,6 @@ void drawHudLayoutEditor(RuntimeConfig& c,bool& changed,int requestedTarget) {
         else if(tabTpsLayoutTarget(selected))draft.tabTps[selected-8]=transform;
         else {auto& value=foreign[selected-6];value.custom=transform.custom;value.x=transform.x;value.y=transform.y;value.scale=transform.scale;value.anchor=transform.anchor;foreignDirty=true;}
         dirty=true;}}
-    if(!foreignReady)disabledTextWrapped("LHoloの配置連携は未準備です。Praxisの配置は編集できます。");
+    if(!foreignReady)disabledTextWrapped("Altematicaの配置連携は未準備です。Praxisの配置は編集できます。");
 }
 }

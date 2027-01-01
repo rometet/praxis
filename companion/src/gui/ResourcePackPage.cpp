@@ -346,7 +346,7 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
         }
         if(backend.phase==packs::TitlePackPhase::Complete){
             ImGui::TextColored(ImVec4(.35f,.80f,.46f,1.f),
-                "再読み込みとLHoloの再開を確認しました。表示も目視で確認してください。");
+                "再読み込みとAltematicaの再開を確認しました。表示も目視で確認してください。");
         }
         if(!lastRequest.empty())ImGui::TextWrapped("%s",lastRequest.c_str());
         if(ImGui::CollapsingHeader("詳細：操作状態とテクスチャ診断")){
@@ -395,7 +395,7 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
         ImGui::BeginDisabled(backend.phase!=packs::TitlePackPhase::Queued&&backend.phase!=packs::TitlePackPhase::Preparing&&backend.phase!=packs::TitlePackPhase::AwaitApply);
         if(ImGui::Button("開始前の取消"))packs::titlePackControl().cancel(backend.token);ImGui::EndDisabled();
     }
-    if(!backend.r24AuthorizedClone||ImGui::CollapsingHeader("処理結果の詳細とLHoloの状態")){
+    if(!backend.r24AuthorizedClone||ImGui::CollapsingHeader("処理結果の詳細とAltematicaの状態")){
     ImGui::SeparatorText(backend.busy?"現在進行中の適用":"前回の適用結果・現在の条件");
     if(backend.token)ImGui::Text("この結果の要求番号: %llu",packs::diagNumber(backend.token));
     ImGui::TextWrapped("%s",backend.status.c_str());
@@ -405,10 +405,10 @@ void drawResourcePackPage(packs::AppliedStackView const& supplied){
         if(observed.stackChecked)ImGui::Text("構成照合: %s / 予定 %zu・実際 %zu",observed.stackMatches?"一致":"不一致",observed.expectedCount,observed.observedCount);
         else ImGui::TextWrapped("構成照合: 再読込終了と安定した現在状態の確認を待っています。");
         for(unsigned i=0;i<observed.peers.size();++i){auto const& peer=observed.peers[i];if(!peer.observed)continue;
-            if(peer.error||!peer.accepted)ImGui::Text("%s: 安全な準備を確認できません（状態 %u・理由 %u）",i?"LHolo":"Praxis",unsigned(peer.phase),peer.error);
-            else if(peer.gpu==packs::OwnedGpuFence::Unknown||peer.gpu==packs::OwnedGpuFence::Pending)ImGui::Text("%s: 描画処理の安全確認を待っています。",i?"LHolo":"Praxis");
-            else if(!peer.receiptMatched&&(peer.phase==packs::WorldPackReloadPhase::Prepared||peer.phase==packs::WorldPackReloadPhase::Ready))ImGui::Text("%s: 安全条件の一致を待っています。",i?"LHolo":"Praxis");
-            else if(peer.readers||peer.jobs||peer.borrowers)ImGui::Text("%s: 処理の終了待ち（読込 %u・作業 %u・参照 %u）",i?"LHolo":"Praxis",peer.readers,peer.jobs,peer.borrowers);
+            if(peer.error||!peer.accepted)ImGui::Text("%s: 安全な準備を確認できません（状態 %u・理由 %u）",i?"Altematica":"Praxis",unsigned(peer.phase),peer.error);
+            else if(peer.gpu==packs::OwnedGpuFence::Unknown||peer.gpu==packs::OwnedGpuFence::Pending)ImGui::Text("%s: 描画処理の安全確認を待っています。",i?"Altematica":"Praxis");
+            else if(!peer.receiptMatched&&(peer.phase==packs::WorldPackReloadPhase::Prepared||peer.phase==packs::WorldPackReloadPhase::Ready))ImGui::Text("%s: 安全条件の一致を待っています。",i?"Altematica":"Praxis");
+            else if(peer.readers||peer.jobs||peer.borrowers)ImGui::Text("%s: 処理の終了待ち（読込 %u・作業 %u・参照 %u）",i?"Altematica":"Praxis",peer.readers,peer.jobs,peer.borrowers);
         }
     }
     ImGui::TextWrapped("表示確認: 適用完了や構成の一致だけでは見た目の変化は確認できません。変更対象のブロックやアイテムを実際に確認してください。ワールド・サーバー側のパックが優先される場合もあります。");

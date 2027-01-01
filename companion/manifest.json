@@ -1,9 +1,9 @@
 {
     "name": "PraxisCompanion",
     "entry": "PraxisCompanion.dll",
-    "version": "0.1.7-rc.4",
+    "version": "0.1.7-rc.5",
     "type": "native",
     "platform": "client",
-    "description": "Praxis Companion 26.60.05 - client utility modules, resource-pack live update, and LHolo placement",
+    "description": "Praxis Companion 26.60.05 - client utility modules, resource-pack live update, and Altematica / LHolo placement",
     "author": "rometet"
 }

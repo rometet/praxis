@@ -1,3 +1,15 @@
+## PraxisCompanion v0.1.7-rc.5
+
+Windows x64 · Minecraft Bedrock 1.26.60.05 · LeviLamina Client 26.60.8
+
+[Altematica](https://github.com/rometet/Altematica) の新しい DLL 名と Mod 名に対応しました。旧 LHolo と Altematica v26.60.0 も認識します。設計図 Mod は一つだけ導入してください。ゲーム終了後に設定をバックアップし、ZIP 内の PraxisCompanion を mods に配置してください。メニューは F10 です。
+
+Praxis now checks for Altematica first and falls back to LHolo for the GUI, HUD and placement bridge. Install one schematic mod at a time. Existing lholo_* exports are supported. Live resource-pack application remains unavailable on this 26.60 route.
+
+This build also includes the font, TabTPS layout and legacy server browser changes already on main. No in-game smoke test was performed for this build.
+
+---
+
 # Changelog
 
 ## v0.1.7-rc.4 (release candidate) — 26.60 candidate (2026-12-10)

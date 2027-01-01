@@ -28,7 +28,7 @@
 #include "core/Settings.h"
 #include "gui/GuiBridge.h"
 #include "ll/api/memory/Hook.h"
-#include "ll/api/mod/ModManagerRegistry.h"
+#include "AltematicaCompat.h"
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/service/TargetedBedrock.h"
 #include "mc/client/game/MinecraftGame.h"
@@ -127,7 +127,7 @@ int praxisPeer(WorldPackReloadCommand c,WorldPackReloadRequest const* r,WorldPac
 struct LholoBinding {std::shared_ptr<ll::mod::NativeMod> owner;HMODULE module{};WorldPackReloadParticipant entry{};};
 auto& binding=*new LholoBinding;
 bool resolveLholo(){
-    auto mod=ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+    auto mod=::praxis::compat::schematicMod();
     if(!mod)return !binding.owner;
     if(mod->getType()!=ll::mod::NativeModManagerName||!mod->isEnabled())return false;
     auto owner=std::static_pointer_cast<ll::mod::NativeMod>(mod);if(!owner->getHandle())return false;

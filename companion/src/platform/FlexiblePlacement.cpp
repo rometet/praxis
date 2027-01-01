@@ -142,8 +142,8 @@ unsigned heldModes(Settings const& settings) noexcept {
 struct LholoModuleLease {
     HMODULE module{};
     LholoModuleLease() noexcept {
-        if (!GetModuleHandleExW(0, L"LHolo.dll", &module))
-            GetModuleHandleExW(0, L"lholo.dll", &module);
+        if (!GetModuleHandleExW(0, L"Altematica.dll", &module))
+            GetModuleHandleExW(0, L"LHolo.dll", &module);
     }
     ~LholoModuleLease() { if (module) FreeLibrary(module); }
     LholoModuleLease(LholoModuleLease const&) = delete;

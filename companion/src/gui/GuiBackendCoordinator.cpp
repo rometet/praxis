@@ -3,7 +3,7 @@
 #include "gui/LholoBridgeGuiHost.h"
 #include "render/Renderer.h"
 #include "runtime/Runtime.h"
-#include "ll/api/mod/ModManagerRegistry.h"
+#include "AltematicaCompat.h"
 #include "ll/api/mod/NativeMod.h"
 #include <mutex>
 #include <atomic>
@@ -48,7 +48,7 @@ void ensureGuiBackend() noexcept {
     try {
         // Called by AfterUIRenderEvent, outside our Present and GUI callbacks.
         // Retirement uses the existing stop paths; no live context migration.
-        auto provider = ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+        auto provider = ::praxis::compat::schematicMod();
         bool const present = provider != nullptr;
         if (current == GuiBackendKind::Standalone) {
             if (!present) return;

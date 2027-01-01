@@ -9,7 +9,7 @@
 #include "core/NativeHookLifetime.h"
 #include "gui/GuiBridge.h"
 #include "ll/api/memory/Hook.h"
-#include "ll/api/mod/ModManagerRegistry.h"
+#include "AltematicaCompat.h"
 #include "ll/api/mod/NativeMod.h"
 #include "mc/client/game/MinecraftGame.h"
 #include "mc/client/game/IClientInstance.h"

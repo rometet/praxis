@@ -11,7 +11,7 @@ import sys
 
 EXPECTED_NAME = "PraxisCompanion"
 EXPECTED_SDK = "26.60.8"
-EXPECTED_VERSION = "0.1.7-rc.4"
+EXPECTED_VERSION = "0.1.7-rc.5"
 
 
 def dll_exports(data: bytes) -> set[str]:

@@ -18,6 +18,7 @@ add_requires("levilamina 26.60.8", {configs = {target_type = "client"}})
 add_requires("bedrockdata v26.60.5-client.16")
 add_requireconfs("**.bedrockdata", {version = "v26.60.5-client.16", override = true})
 add_requires("levibuildscript 0.6.1")
+add_requires("prelink v0.8.8")
 add_requires("nlohmann_json 3.12.0")
 add_requires("imgui v1.91.9", {configs = {shared = false, win32 = true, dx11 = true, no_demo_windows = true}})
 -- Toolchain is overridable for host-only tests on QA boxes without clang-cl
@@ -456,7 +457,7 @@ target("PraxisCompanion")
     -- A full local PDB is retained privately, never published with this release.
     add_shflags("/PDBALTPATH:PraxisCompanion.pdb", {force = true})
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "0.1.7-rc.4", modPlatform = "client"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "0.1.7-rc.5", modPlatform = "client"})
     add_includedirs("src", "../src/vendor/kiero")
     add_files("src/Mod.cpp", "src/runtime/Runtime.cpp", "src/MemoryOperators.cpp")
     add_files("src/platform/Native.cpp", "src/platform/FlexiblePlacement.cpp", "src/platform/TimeChanger.cpp", "src/platform/WeatherChanger.cpp", "src/platform/EffectPatches.cpp")
@@ -466,7 +467,7 @@ target("PraxisCompanion")
     add_files(table.unpack(integrated_sources))
     -- BEI canceled by user directive (USER-QA-20261125): no BEI core in
     -- production. Pure core sources stay under src/core/bei for history only.
-    add_packages("levilamina", "imgui")
+    add_packages("levilamina", "prelink", "imgui")
     add_syslinks("user32", "dxgi", "d3d11", "d3d12", "delayimp")
     add_syslinks("bcrypt", "psapi")
     -- Bedrock 26.60's published native runtime exports these two exact SDK

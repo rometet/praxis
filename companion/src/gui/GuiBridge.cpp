@@ -29,7 +29,7 @@
 #include "platform/FastBlockPlacement.h"
 
 #ifndef PRAXIS_GUI_HEADLESS_TEST
-#include "ll/api/mod/ModManagerRegistry.h"
+#include "AltematicaCompat.h"
 #include "ll/api/mod/NativeMod.h"
 #endif
 
@@ -820,7 +820,7 @@ void drawDetails(RuntimeConfig& config, Feature feature, bool& changed) {
         ImGui::BulletText("反転 (Reverse) (%c): 通常の向きを反転します",o.reverseKey);
         ImGui::TextWrapped("両方のキーを押すと Into を反転します。Observerはセンサー/出力の向きが反転します。");
         ImGui::TextWrapped("対応: ピストン、Observer、ドロッパー、ディスペンサー、かまど、チェスト、樽。");
-        ImGui::TextWrapped("Praxisの検証済みネイティブ設置入力経由で送ります（LHolo導入時も同じ）。サーバーが受理する向きは実機で未確認です。");
+        ImGui::TextWrapped("Praxisの検証済みネイティブ設置入力経由で送ります（Altematica導入時も同じ）。サーバーが受理する向きは実機で未確認です。");
         ImGui::TextDisabled("アクションキーの変更は「キー割当」で行います。このページでは変更できません。");
         break;
     }
@@ -1543,8 +1543,8 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
          "現在チャンクと高さの範囲", &config.chunkBorder.showHud, true},
         {"TabTPS", "TabTPS TPS MSPT Ping CPU メモリ サーバー性能",
          "サーバー観測値のTab/ActionBar/BossBar表示", nullptr, true, true},
-        {"設計図・材料HUD / HUD配置", "Schematic Materials LHolo HUD Layout Editor 位置 倍率",
-         "設計図と材料の表示はLHolo側。配置はHUD配置で調整", nullptr, true},
+        {"設計図・材料HUD / HUD配置", "Schematic Materials Altematica HUD Layout Editor 位置 倍率",
+         "設計図と材料の表示はAltematica側。配置はHUD配置で調整", nullptr, true},
         {"照準ブロック情報 (Jade相当)", "BlockInfo Jade WAILA 照準 ブロック エンティティ アイコン パネル",
          "照準先のブロック・エンティティ情報（Jade相当）", &o.blockInfoHud, false},
     };
@@ -1558,7 +1558,7 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
     if(twoPane)ImGui::BeginChild("##hud_card_list",{listWidth,0.f},ImGuiChildFlags_Borders);
     else ImGui::BeginChild("##hud_card_list",{0.f,avail.y*0.5f},ImGuiChildFlags_Borders);
     int visible=0;int firstVisible=hudDetail;
-    constexpr char const* shortTitles[]{"情報HUD","装備・耐久","オフハンド","満腹度 / AppleSkin","状態効果","チャンク情報","TabTPS","LHolo 設計図・材料","照準情報 / Jade"};
+    constexpr char const* shortTitles[]{"情報HUD","装備・耐久","オフハンド","満腹度 / AppleSkin","状態効果","チャンク情報","TabTPS","Altematica 設計図・材料","照準情報 / Jade"};
     bool const table=ImGui::BeginTable("##HudSelectorRows",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_NoPadOuterX);
     if(table){ImGui::TableSetupColumn("##name",ImGuiTableColumnFlags_WidthStretch);ImGui::TableSetupColumn("##state",ImGuiTableColumnFlags_WidthFixed,ImGui::GetFontSize()*3.4f);}
     for(int i=0;i<hudCardCount;++i) {
@@ -1583,7 +1583,7 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
 #endif
         } else {
             if(table)ImGui::TableSetColumnIndex(1);
-            ImGui::TextDisabled(card.tabTps ? "設定" : "LHolo");
+            ImGui::TextDisabled(card.tabTps ? "設定" : "Altematica");
         }
 #ifdef PRAXIS_GUI_HEADLESS_TEST
         hudSettingsTestCards.push_back(probe);
@@ -1680,7 +1680,7 @@ void drawHudSettings(RuntimeConfig& config, bool& changed, int& selected) {
         tabtps::drawTabTpsSettingsPage();
         break;
     case 7:
-        disabledTextWrapped("設計図と材料の表示切替はLHoloで設定");
+        disabledTextWrapped("設計図と材料の表示切替はAltematicaで設定");
         break;
     case 8:
         // The card header above owns the single ON/OFF for blockInfoHud; the
@@ -2460,7 +2460,7 @@ bool chunkHudNeeded() noexcept { return hudNeeded(); }
 #ifndef PRAXIS_GUI_HEADLESS_TEST
 bool lholoBridgeCompatible() noexcept {
     try {
-        auto mod = ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+        auto mod = ::praxis::compat::schematicMod();
         if (!mod || mod->getType() != ll::mod::NativeModManagerName || !mod->isEnabled()) return false;
         auto provider = std::static_pointer_cast<ll::mod::NativeMod>(mod);
         if (!provider->getHandle()) return false;
@@ -2531,7 +2531,7 @@ bool startLholoBridge() noexcept {
     auto const now = GetTickCount64();
     if (now < nextBridgeAttempt.load(std::memory_order_acquire)) return false;
     nextBridgeAttempt.store(now + 500, std::memory_order_release);
-    auto mod = ll::mod::ModManagerRegistry::getInstance().getMod("LHolo");
+    auto mod = ::praxis::compat::schematicMod();
     if (!mod || mod->getType() != ll::mod::NativeModManagerName || !mod->isEnabled()) return false;
     auto provider = std::static_pointer_cast<ll::mod::NativeMod>(mod);
     if (!provider->getHandle()) return false;

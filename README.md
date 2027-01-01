@@ -1,10 +1,10 @@
 # Praxis Client / PraxisCompanion
 
-> **v0.1.7-rc.4 release candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+> **[v0.1.7-rc.5](https://github.com/rometet/praxis/releases/tag/v0.1.7-rc.5)** · Minecraft Bedrock for Windows 1.26.60.05 · LeviLamina Client 26.60.8 · x64
 
-**Previous published prerelease: v0.1.7-rc.3** — Minecraft Bedrock for Windows **1.26.60.05**, Windows x64, pinned **LeviLamina Client 26.60.0** (build f28a4b5d).
+Praxis runs independently. Press **F10** to open its menu. For shared HUD controls and Flexible Placement, install [Altematica](https://github.com/rometet/Altematica) separately. This build supports both Altematica.dll and the earlier LHolo.dll. Install only one schematic mod.
 
-Praxis is an independent client-side utility mod. The GUI opens with **F10**. LHolo is installed separately and is required for FlexiblePlacement's native placement bridge (ABI v2).
+Older release instructions and in-game results below refer to previous builds.
 
 ## 26.60 updates verified in-game
 
