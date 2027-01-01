@@ -114,6 +114,11 @@ void testGuiOpeningAndHotkeys() {
     pointClick(unifiedHotkeyHeaderProbe[0],unifiedHotkeyHeaderProbe[1]);io.AddInputCharactersUTF8("LHolo");frame();frame();
     check(unifiedHotkeyUiProbes.size()==18,"actual Search field finds all eighteen foreign hotkey rows (incl. the counterpart's EasyPlace/RangePlace toggles)");
     for(auto const& p:unifiedHotkeyUiProbes)check(p.group==3,"search excludes local and fixed rows");
+    io.AddKeyEvent(ImGuiKey_LeftCtrl,true);io.AddKeyEvent(ImGuiKey_A,true);frame();
+    io.AddKeyEvent(ImGuiKey_A,false);io.AddKeyEvent(ImGuiKey_LeftCtrl,false);frame();
+    io.AddInputCharactersUTF8("Altematica");frame();frame();
+    check(unifiedHotkeyUiProbes.size()==18,"Altematica search also finds all eighteen schematic hotkeys");
+    for(auto const& p:unifiedHotkeyUiProbes)check(p.group==3,"Altematica search excludes local and fixed rows");
     saveRender("praxis-ui-hotkeys-lholo-desktop.ppm",ImGui::GetDrawData(),1280,720);
     io.DisplaySize={640,480};
     for(auto* w:context->Windows)if(std::string_view(w->Name)=="Praxis Client###praxis_client"){w->Size={616,456};w->Pos={12,12};}

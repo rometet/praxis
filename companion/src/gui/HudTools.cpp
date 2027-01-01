@@ -353,7 +353,7 @@ void drawUnifiedHotkeys(RuntimeConfig& c,bool& changed,std::uint32_t& bindingEdi
             if(conflictsOnly&&with.empty())continue;
             if(bindingFilter==1&&!row.chord.key)continue;
             if(bindingFilter==2&&row.chord.key)continue;
-            std::string const searchable=std::string(categoryLabel(section))+" "+row.label+" "+contextLabel(row)+" "+bindingText(row);
+            std::string const searchable=std::string(categoryLabel(section))+(section==3?" LHolo ":" ")+row.label+" "+contextLabel(row)+" "+bindingText(row);
             if(contains(searchable,search))visible.push_back(&row);
         }
         if(visible.empty())continue;
