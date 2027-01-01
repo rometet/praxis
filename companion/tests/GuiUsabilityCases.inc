@@ -114,8 +114,12 @@ void testGuiOpeningAndHotkeys() {
     pointClick(unifiedHotkeyHeaderProbe[0],unifiedHotkeyHeaderProbe[1]);io.AddInputCharactersUTF8("LHolo");frame();frame();
     check(unifiedHotkeyUiProbes.size()==18,"actual Search field finds all eighteen foreign hotkey rows (incl. the counterpart's EasyPlace/RangePlace toggles)");
     for(auto const& p:unifiedHotkeyUiProbes)check(p.group==3,"search excludes local and fixed rows");
-    io.AddKeyEvent(ImGuiKey_LeftCtrl,true);io.AddKeyEvent(ImGuiKey_A,true);frame();
-    io.AddKeyEvent(ImGuiKey_A,false);io.AddKeyEvent(ImGuiKey_LeftCtrl,false);frame();
+    // Clear the legacy query using actual key presses in the headless backend.
+    for (int i=0;i<5;++i) {
+        io.AddKeyEvent(ImGuiKey_Backspace,true);frame();
+        io.AddKeyEvent(ImGuiKey_Backspace,false);frame();
+    }
+    check(unifiedHotkeyUiProbes.size()>18,"clearing the old query restores local hotkeys");
     io.AddInputCharactersUTF8("Altematica");frame();frame();
     check(unifiedHotkeyUiProbes.size()==18,"Altematica search also finds all eighteen schematic hotkeys");
     for(auto const& p:unifiedHotkeyUiProbes)check(p.group==3,"Altematica search excludes local and fixed rows");
